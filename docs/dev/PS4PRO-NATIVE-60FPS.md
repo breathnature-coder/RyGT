@@ -81,3 +81,38 @@ Use a clean checkout and a matching 2026-12-03 package. Back up its
 `libs/libSceVideoOut.prx` and replace only that file with the tested renderer artifact.
 Preserve the original package/runtime and save data. Verify the build SHA and checksum.
 The workflow uses the fork's exact commit, not the upstream default branch.
+
+## PERF-SGT-902: exact readback range union and Release diagnostic overhead
+Linear image readback tracks the written subranges of each 4 KiB guest page.
+The old operation erased and reinserted intervals for every overlap, and linearly
+walked all prior intervals for disjoint forward rows. This revision uses constant
+cost forward/reverse end fast paths, a binary search for out-of-order rows, and
+one consolidation of overlapping intervals. The exact union and all pitch-padding
+gaps are preserved (no GPU writes, copy sizes, or required barriers are removed).
+All six DIAG-GTS-411 page-marking atomic counters and their storage are now
+compiled only in the diagnostics build, matching their existing report reader.
+
+Host check:
+```sh
+g++ -O3 -std=c++20 -Wall -Wextra -Werror -I renderer \
+    renderer/ryty_gpu/tests/page_download_ranges_test.cpp -o page_download_ranges_test
+./page_download_ranges_test
+./page_download_ranges_test --bench
+```
+
+512,000 randomized intervals were compared byte-for-byte against the original and
+an independent 4 KiB bitset; gaps, zero/reversed ranges, adjacency, containment,
+collisions and the high 64-bit address boundary were checked. Synthetic medians
+from five 6.4-million-insert runs per mode on GCC 14.2 (nanoseconds per insert):
+
+| 64 row pattern | Original | Optimized |
+|---|---:|---:|
+| Contiguous forward | 4.63 | 1.85 |
+| Disjoint forward | 54.08 | 6.50 |
+| Disjoint reverse | 24.62 | 20.68 |
+| Disjoint permuted | 32.66 | 26.02 |
+
+The exact timings are machine-dependent and only describe helper cost, not
+game FPS. The Windows renderer build must validate integration. Initial CI
+must finish before the follow-up build; concurrency now queues instead of
+cancelling the first run.
