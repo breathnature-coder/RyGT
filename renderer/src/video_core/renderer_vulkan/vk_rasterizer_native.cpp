@@ -43,6 +43,7 @@
 #include "ryty_gpu/native/mapping_refresh.h"
 #include "ryty_gpu/native/writeback_plan.h"
 #include "ryty_gpu/native/page_download_ranges.h"
+#include "ryty_gpu/native/recent_gpu_writes.h"
 #include "ryty_gpu/native/safe_page_snapshot.h"
 #include "ryty_gpu/native/upload_cause.h"
 #include "ryty_gpu/native/local_tiled_source.h"
@@ -9999,41 +10000,19 @@ static bool ComputePrefixSnapshotOn() {
     return on;
 }
 namespace {
-// By 16 KiB page, the last frame GPU work wrote it; writes over 16 MiB are kept as ranges.
+// PERF-SGT-903: the same exact write-history proof, with repeated same-frame
+// page spans and large ranges consolidated under the existing mutex.
 std::mutex gpu_writes_mutex;
-std::unordered_map<u64, u64> gpu_write_pages;
-std::vector<std::tuple<u64, VAddr, VAddr>> gpu_write_ranges;
-u64 gpu_writes_pruned = 0, gpu_pages_pruned = 0;
+Native::RecentGpuWrites gpu_writes;
 } // namespace
-static void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
+static void NoteGpuWrite(u64 frame, VAddr address, u64 size) { // PERF-SGT-247 / PERF-SGT-903
     if (!ComputePrefixSnapshotOn() || size == 0) return;
     std::scoped_lock lock{gpu_writes_mutex};
-    if (frame != gpu_writes_pruned) { // drop what is older than four frames
-        if (frame >= gpu_pages_pruned + 64 || frame < gpu_pages_pruned) { // the pages now and then
-            gpu_pages_pruned = frame;
-            std::erase_if(gpu_write_pages, [&](const auto& p) { return p.second + 4 < frame; });
-        }
-        gpu_writes_pruned = frame;
-        std::erase_if(gpu_write_ranges, [&](const auto& w) { return std::get<0>(w) + 4 < frame; });
-    }
-    if (size > 16_MB) {
-        gpu_write_ranges.emplace_back(frame, address, address + size);
-        return;
-    }
-    for (u64 page = address >> 14; page <= (address + size - 1) >> 14; ++page) {
-        gpu_write_pages[page] = frame;
-    }
+    gpu_writes.Note(frame, address, size);
 }
 static bool GpuWroteLately(u64 frame, VAddr address, u64 size) { // PERF-SGT-247
     std::scoped_lock lock{gpu_writes_mutex};
-    for (u64 page = address >> 14; page <= (address + size - 1) >> 14; ++page) {
-        const auto it = gpu_write_pages.find(page);
-        if (it != gpu_write_pages.end() && it->second + 4 >= frame) return true;
-    }
-    return std::ranges::any_of(gpu_write_ranges, [&](const auto& w) {
-        return std::get<0>(w) + 4 >= frame && std::get<1>(w) < address + size &&
-               address < std::get<2>(w);
-    });
+    return gpu_writes.WroteLately(frame, address, size);
 }
 
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr address, u64 size,

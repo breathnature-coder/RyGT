@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ps4pro-renderer-${{ github.ref }}
+  group: ps4pro-renderer-${{ github.sha }} # PERF-SGT-903: keep each A/B revision build
   cancel-in-progress: false
 jobs:
   host-test:
@@ -28,6 +28,9 @@ jobs:
           g++ -O3 -std=c++20 -Wall -Wextra -Werror -I renderer \
               renderer/ryty_gpu/tests/page_download_ranges_test.cpp -o /tmp/page_download_ranges_test
           /tmp/page_download_ranges_test
+          g++ -O3 -std=c++20 -Wall -Wextra -Werror -I renderer \
+              renderer/ryty_gpu/tests/recent_gpu_writes_test.cpp -o /tmp/recent_gpu_writes_test
+          /tmp/recent_gpu_writes_test
   windows-renderer:
     needs: host-test
     runs-on: windows-2022

@@ -116,3 +116,46 @@ The exact timings are machine-dependent and only describe helper cost, not
 game FPS. The Windows renderer build must validate integration. Initial CI
 must finish before the follow-up build; concurrency now queues instead of
 cancelling the first run.
+
+## PERF-SGT-903: cheap exact recent GPU-write history
+PERF-SGT-247's prefix-snapshot safety check avoids taking a GPU-authored
+prefix from CPU memory. Keep the original 16 KiB page granularity for
+writes up to 16 MiB, exact byte overlap for larger writers, 4-frame
+lookback, 64-frame page pruning, and the existing mutex. A 64-entry
+same-frame memo skips repeated multi-page stamps only when its complete
+start page and covered end page prove the write is already recorded.
+Every frame transition invalidates it (even backwards). Large writes
+are stored as exact sorted unions per frame; the query binary-searches
+these rather than scanning duplicate writes. The shader snapshot policy,
+CPU protection, DropGathers, GPU synchronization and transfer bytes are
+unchanged. Inputs are the existing valid guest buffer ranges.
+
+Host checks: 200,000 randomized mixed writes (plus repeats, containment
+and explicit boundary cases) and over 1,600,000 queries against the
+original implementation, including backward frame changes, expiration,
+the 16 MiB threshold, overlaps and gaps. Run with:
+```sh
+g++ -O3 -std=c++20 -Wall -Wextra -Werror -I renderer \
+    renderer/ryty_gpu/tests/recent_gpu_writes_test.cpp -o recent_gpu_writes_test
+./recent_gpu_writes_test --bench
+```
+A synthetic five-trial median, GCC 14.2, 160 frames x 512 writes per trial,
+one positive and one negative read per write, CPU pinned, alternating
+test order (nanoseconds per write + two queries, excluding the unchanged
+mutex):
+
+| Workload | Original | Optimized |
+|---|---:|---:|
+| Repeated 512 KiB | 259.58 | 31.70 |
+| Disjoint single page | 35.34 | 28.67 |
+| Repeated 24 MiB | 4957.39 | 36.79 |
+| Disjoint 64 KiB | 28.06 | 24.45 |
+| Mixed (one in eight repeated 512 KiB) | 37.73 | 16.40 |
+
+Single-page timings varied between trials (including regressions on some
+runs); the multi-page and large-range repeated-write gains were consistent.
+These are isolated helper costs, not measured frame times or speedups in
+GT7. ASan/UBSan and all three host tests pass. Full renderer build and
+in-game correctness/performance still need validation. CI now groups by
+exact commit SHA so a new revision does not replace an older pending
+A/B build.
