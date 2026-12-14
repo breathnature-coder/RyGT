@@ -1,0 +1,83 @@
+# PS4 Pro native 60 FPS performance branch
+Baseline: RyGT release 2026-12-03, build d4f4a7942322a5c2621a6f8f0fad6c50bd97e0a2.
+The tag commit 98a247a931249dfee0974cdb108edd35e9b0fe36 has the identical source tree
+e0b8a5079f98a12259e1f4a8ec4c529576ea3942; the branch uses the exact CI build SHA.
+
+## Acceptance
+- PS4 Pro mode, no frame generation (FSR/DLSS frame generation both off).
+- Keep the same in-game settings, camera, resolution/upscaler, and driver as baseline.
+  PS4 Pro 1080p TV and PS4 Pro 4K TV (checkerboard) are separate test configurations.
+  Do not change to base PS4, skip draws, disable necessary sync, or lower image quality
+  to meet the target. Test native rendered frames, not generated/presented frames.
+- Aim for 60 native FPS with a 16.67 ms frame-time budget in most gameplay scenes,
+  including a 20-car start, clear-weather circuit, city circuit, wet night, and replay.
+  Report median / p95 / p99 frame times, 1% low FPS, time beyond the budget,
+  CPU submission vs. GPU busy time, VRAM, and stalls. Measure cold shader-cache
+  loading separately from matched warm-cache runs. Repeat each 60–120 s route three times.
+- GT7 is the initial demanding target; the altered renderer lookup is shared with GT Sport.
+  Check both if available. Preserve the 2026-12-03 descriptor publication and device-loss fixes.
+
+## PERF-SGT-901: imported view lookup
+DirectMemory::FindBuffer previously had a one-range thread-local memo. Its upstream
+PERF-GT7-127 comment reports ~10,000 queries per frame in a 20-car race and ~2.5%
+of busy recorder time in the map walk. This patch adds one fixed-cost, 64-entry
+indexed probe **only under the existing mutex** after the original recent-view miss.
+It validates owner, mapping epoch, exclusive range and remaining size; collisions fall
+back to the exact map. The original lock-free single-view lookup remains unchanged.
+Switch `SHADGT_DIRECT_FIND_MULTI=0` restores the one-view path. Use it for A/B and keep
+all other switches unchanged. No new diagnostics on the Release hot path.
+
+Host-only test:
+```sh
+g++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread -I renderer \
+    renderer/ryty_gpu/tests/direct_range_memo_test.cpp -o direct_range_memo_test
+./direct_range_memo_test
+./direct_range_memo_test --bench
+```
+
+Confirmed on the Linux host with GCC 14.2: 500,000 randomized oracle comparisons,
+owner/epoch transitions, gaps and zero-length boundaries, including 64-bit range
+overflow checks. ASan/UBSan passed with leak detection disabled (host restriction).
+In a synthetic alternating-four-view run map walks fell from 10,000 to 4. Five
+4-million-lookup trials per workload gave the following medians (ns/lookup;
+single thread with a modeled map and mutex, not game telemetry):
+
+| Active views | Baseline | Indexed |
+|---:|---:|---:|
+| 1 | 4.44 | 4.48 |
+| 4 | 30.75 | 15.77 |
+| 8 | 27.56 | 15.99 |
+| 32 | 32.25 | 31.34 |
+| 128 | 31.84 | 32.71 |
+
+This isolated lookup improvement does not demonstrate a whole-game FPS gain.
+No Windows renderer build or actual game run is claimed.
+
+## Next profiling targets
+1. Establish baseline with exact GPU model, driver, CPU, resolution, Pro TV mode,
+   frame generation off, per-game serial, warm shader state. Use existing native
+   recorder/timing diagnostics in an optimized diagnostics build, and Release for FPS.
+2. CPU bound: compare ordered recorder resource lookup, pipeline/descriptor binding,
+   queue waits and command recording. Reduce redundant work while preserving
+   descriptor publication, resource ownership and GPU-tick retirement.
+3. GPU bound: use GPU timestamps and Nsight to identify main scene, shadow cascades,
+   reflections, mirror, occlusion and PCIe transfers. Preserve game rendering
+   semantics, optimize barriers and uploads only when dependencies prove them redundant.
+4. Shader/PSO stutter: measure cold/warm compilation stalls, reuse persistent pipeline
+   caches and prioritize imminently needed work; do not drop necessary shaders.
+5. Validate A/B in Release with identical scenes and no FG. Keep smaller changes
+   separable and revert any correctness or frametime regression.
+
+## Build and install
+The stock package CI checks out upstream RyGT-Team/RyGT even when invoked in a fork.
+Use the branch-local `PS4 Pro renderer validation` workflow (when fork Actions
+are enabled), or run the normal Windows renderer build from this checkout with
+the upstream pinned toolchain:
+```powershell
+. ./ci/setup-hosted-windows.ps1
+& ./ci/build-windows.ps1 -Target Renderer -Flavor Release
+```
+Use a clean checkout and a matching 2026-12-03 package. Back up its
+`libs/libSceVideoOut.prx` and replace only that file with the tested renderer artifact.
+Preserve the original package/runtime and save data. Verify the build SHA and checksum.
+The workflow uses the fork's exact commit, not the upstream default branch.

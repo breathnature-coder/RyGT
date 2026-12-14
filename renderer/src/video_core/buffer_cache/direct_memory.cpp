@@ -246,7 +246,15 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindBuffer(VAddr addr
         const char* env = std::getenv("SHADGT_DIRECT_FIND_RECENT");
         return !(env && env[0] == '0');
     }();
+    // PERF-SGT-901: preserve the lock-free single-view path; under the map lock,
+    // also try one indexed disjoint view before traversing the tree. No new unlocked
+    // pointer lifetime assumptions. The switch permits same-build A/B.
+    static const bool multi_recent = [] {
+        const char* env = std::getenv("SHADGT_DIRECT_FIND_MULTI");
+        return !(env && env[0] == '0');
+    }();
     static thread_local Native::EpochRangeMemo<const Buffer*> memo;
+    static thread_local Native::EpochRangeBucketMemo<const Buffer*> older;
     if (recent_on) {
         const auto epoch = imported_view_epoch.load(std::memory_order_acquire);
         if (const auto found = memo.Find(this, epoch, address, size))
@@ -256,6 +264,12 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindBuffer(VAddr addr
     const auto epoch = imported_view_epoch.load(std::memory_order_acquire);
     if (const auto found = memo.Find(this, epoch, address, size))
         return std::make_pair(found->value, found->offset);
+    if (multi_recent) {
+        if (const auto hit = older.Find(this, epoch, address, size)) {
+            memo.Store(this, epoch, hit->begin, hit->end, hit->value);
+            return std::make_pair(hit->value, address - hit->begin);
+        }
+    }
     auto it = views.upper_bound(address);
     if (it == views.begin()) {
         return std::nullopt;
@@ -264,7 +278,12 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindBuffer(VAddr addr
     if (address < view.begin || address > view.end || size > view.end - address || !view.wrapper) {
         return std::nullopt;
     }
-    memo.Store(this, epoch, view.begin, view.end, view.wrapper.get());
+    // The exclusive end cannot hit a memo, even for a zero-sized request.
+    if (address < view.end) {
+        memo.Store(this, epoch, view.begin, view.end, view.wrapper.get());
+        if (multi_recent)
+            older.Store(this, epoch, address, view.begin, view.end, view.wrapper.get());
+    }
     return std::make_pair(static_cast<const Buffer*>(view.wrapper.get()), address - view.begin);
 }
 

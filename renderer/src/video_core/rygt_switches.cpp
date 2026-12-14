@@ -232,6 +232,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_ASYNC_DESCRIPTOR_UPDATES|flag|Native recorder & sync|off|1 = on|The command thread writes new descriptor sets instead of the recorder, which made about two such driver calls per race draw (PERF-GTS-371). Experimental.",
     "RYGTSW1|SHADGT_CORE_OWNERS|int|Native recorder & sync|0 (none)|bitmask: 1 command processor, 2 recorder, 4 Vulkan commands, 0 none|Gives renderer threads a CPU core each; the game keeps only the cores left. Try 2 on 8+ cores with SMT; much slower on 6; ignored on hybrid CPUs.",
     "RYGTSW1|SHADGT_DIRECT_FIND_RECENT|flag|Native recorder & sync|on|0 = off|Each thread remembers recently found direct-memory views to skip the locked map lookup (PERF-GT7-127); 0 turns it off.",
+    "RYGTSW1|SHADGT_DIRECT_FIND_MULTI|flag|Native recorder & sync|on|0 = off|Probe an indexed cache of imported views under the map lock before traversing the map (PERF-SGT-901).",
     "RYGTSW1|SHADGT_FLAT_PREFETCH|flag|Native recorder & sync|on|0 = off|Prefetches each stage's shader user data into cache before binding buffers (PERF-GT7-122); 0 turns it off.",
     "RYGTSW1|SHADGT_GFX_YIELD_PACKETS|int|Native recorder & sync|32|graphics packets between yields; 0 = never yield|Lets compute submissions decode after every N graphics packets (PERF-GT7-052); 0 never yields.",
     "RYGTSW1|SHADGT_INDIRECT_AHEAD|flag|Native recorder & sync|on|0 = off|Selects indirect draws' pipelines ahead on the command thread too (PERF-GT7-031); 0 lets the recorder select them as before.",
