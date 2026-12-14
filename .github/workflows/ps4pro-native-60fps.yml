@@ -1,0 +1,74 @@
+# FEAT-RT-901: build the exact fork revision rather than the upstream release.
+name: PS4 Pro renderer validation
+on:
+  push:
+    branches: [perf/ps4pro-native-60fps]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ps4pro-renderer-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  host-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate imported view lookup
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          g++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread -I renderer \
+              renderer/ryty_gpu/tests/direct_range_memo_test.cpp -o /tmp/direct_range_memo_test
+          /tmp/direct_range_memo_test
+  windows-renderer:
+    needs: host-test
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      RENDERER_SHA: ${{ github.sha }}
+      RYGT_CODESIGN: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build and identify the exact fork renderer
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((& git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Source mismatch' }
+          git config core.longpaths true
+          . ./ci/setup-hosted-windows.ps1
+          & ./ci/build-windows.ps1 -Target Renderer -Flavor Release
+          $renderer = 'artifacts/renderer/libSceVideoOut.prx'
+          if (!(Test-Path $renderer -PathType Leaf)) { throw 'Renderer not built' }
+          if ((Get-Content -Raw artifacts/renderer/RYGT-COMMIT.txt).Trim() -cne $env:GITHUB_SHA) {
+              throw 'Renderer commit mismatch'
+          }
+          New-Item -ItemType Directory -Force artifacts/ps4pro | Out-Null
+          Copy-Item $renderer artifacts/ps4pro/libSceVideoOut.prx
+          $hash = (Get-FileHash $renderer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  libSceVideoOut.prx" | Set-Content artifacts/ps4pro/SHA256SUMS.txt
+          @{
+              repository = $env:GITHUB_REPOSITORY
+              commit = $env:GITHUB_SHA
+              base_release = 'rygt-2026-12-03'
+              flavor = 'Release'
+              sha256 = $hash
+          } | ConvertTo-Json | Set-Content artifacts/ps4pro/BUILD-INFO.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ps4pro-native-renderer-${{ github.sha }}
+          path: source/artifacts/ps4pro/
+          if-no-files-found: error
+          retention-days: 7
