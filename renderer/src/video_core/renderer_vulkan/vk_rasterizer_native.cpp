@@ -15254,6 +15254,10 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
                 continue;
             }
         }
+        // PERF-SGT-904: a newly allocated/written dynamic set must bind even
+        // if the driver has reused its numeric handle. Only immutable cache
+        // hits above can reuse the previous recorded dynamic binding.
+        if (reuse && dynamic_buffers != 0) s.binding_commands.ForgetSet(index);
         trace.Next(4);
         const u64 layout_key = u64(VkDescriptorSetLayout(layout));
         vk::DescriptorSet set{};
@@ -15498,12 +15502,15 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         },
         [&](u32 index,vk::DescriptorSet set) {
             if (const auto& offsets = dynamic_offsets[index]; !offsets.empty()) {
-                // PERF-GTS-374: the same set with other offsets is another binding.
+                // PERF-SGT-904: the same set with other offsets is another
+                // binding. Skip only exact, already-recorded dynamic state.
                 flush_bind_run();
+                const std::span<const u32> values{offsets.data(), offsets.size()};
+                if (reuse && s.binding_commands.SameDynamicSet(index, set, values)) return;
                 trace.Next(8);
                 cmdbuf.bindDescriptorSets(bind_point, pipeline.GetLayout(), index, set,
                     vk::ArrayProxy<const u32>{static_cast<u32>(offsets.size()), offsets.data()});
-                if (reuse) s.binding_commands.ForgetSet(index);
+                if (reuse) s.binding_commands.NoteDynamicSet(index, set, values);
                 return;
             }
             if (reuse && s.binding_commands.SameSet(index, set)) return;

@@ -45,11 +45,37 @@ public:
         push_known = true;
     }
     bool SameSet(std::size_t index, Set value) const noexcept {
-        return index < Sets && set_known[index] && sets[index] == value;
+        return index < Sets && set_known[index] && dynamic_counts[index] == 0 &&
+               sets[index] == value;
     }
     void NoteSet(std::size_t index, Set value) noexcept {
         if (index >= Sets) return;
         sets[index] = value;
+        dynamic_counts[index] = 0;
+        set_known[index] = true;
+        pushed_known[index] = false;
+    }
+    // PERF-SGT-904: a dynamic binding is reusable only with the exact same
+    // set and ALL offsets, in order, in the current prepared command state.
+    // Keep a fixed-size copy; large arrays conservatively bind each time.
+    static constexpr std::size_t MaxMemoizedDynamicOffsets = 32;
+    bool SameDynamicSet(std::size_t index, Set value,
+                        std::span<const std::uint32_t> offsets) const noexcept {
+        return index < Sets && !offsets.empty() &&
+               offsets.size() <= MaxMemoizedDynamicOffsets && set_known[index] &&
+               sets[index] == value && dynamic_counts[index] == offsets.size() &&
+               std::equal(offsets.begin(), offsets.end(), dynamic_values[index].begin());
+    }
+    void NoteDynamicSet(std::size_t index, Set value,
+                        std::span<const std::uint32_t> offsets) noexcept {
+        if (index >= Sets) return;
+        if (offsets.empty() || offsets.size() > MaxMemoizedDynamicOffsets) {
+            ForgetSet(index);
+            return;
+        }
+        sets[index] = value;
+        std::copy(offsets.begin(), offsets.end(), dynamic_values[index].begin());
+        dynamic_counts[index] = static_cast<std::uint8_t>(offsets.size());
         set_known[index] = true;
         pushed_known[index] = false;
     }
@@ -74,6 +100,8 @@ private:
     bool layout_known{}, push_known{};
     Push push{};
     std::array<Set, Sets> sets{};
+    std::array<std::uint8_t, Sets> dynamic_counts{};
+    std::array<std::array<std::uint32_t, MaxMemoizedDynamicOffsets>, Sets> dynamic_values{};
     std::array<bool, Sets> set_known{}, pushed_known{};
     std::array<std::vector<std::uint64_t>, Sets> pushed;
 };

@@ -159,3 +159,22 @@ GT7. ASan/UBSan and all three host tests pass. Full renderer build and
 in-game correctness/performance still need validation. CI now groups by
 exact commit SHA so a new revision does not replace an older pending
 A/B build.
+
+## PERF-SGT-904: exact dynamic descriptor command reuse (candidate)
+Before this change the serial recorder always issued a new dynamic descriptor
+bind even for an already bound set with identical offsets. Keep exact set
+identity, offset count and the full ordered offset values (up to 32 inline),
+under the existing layout / bind-point / resource-generation / command-epoch
+invalidation policy. An oversized offset array always emits. A cache miss/new
+allocation explicitly forgets the old binding before recording, even if its
+numeric handle is recycled. Static sets and pushed descriptors invalidate
+dynamic state; the parallel-worker capture path is unchanged. No Vulkan
+barriers, descriptor writes, draw calls, shader settings or image quality
+are removed. SHADGT_NATIVE_REUSE=0 disables all existing binding reuse.
+
+Host regression: existing binding memo replay, 300,000 mixed dynamic/static/
+pushed state transitions against an independent model, exact offset copies,
+new-set handle recycling, and large-array fallback. A synthetic 10,000 identical
+bind sequence is expected to issue a single command. This is a command-count
+test, not a measured game FPS improvement. The candidate branch gets the
+same Windows CI as the main performance branch; promote only after checks.

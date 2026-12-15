@@ -2,7 +2,7 @@
 name: PS4 Pro renderer validation
 on:
   push:
-    branches: [perf/ps4pro-native-60fps]
+    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci]
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Validate imported view lookup
+      - name: Validate renderer performance changes
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -31,6 +31,17 @@ jobs:
           g++ -O3 -std=c++20 -Wall -Wextra -Werror -I renderer \
               renderer/ryty_gpu/tests/recent_gpu_writes_test.cpp -o /tmp/recent_gpu_writes_test
           /tmp/recent_gpu_writes_test
+          # PERF-SGT-904: test existing and new binding behavior, with sanitizers.
+          g++ -O3 -std=c++20 -Wall -Wextra -Werror -I renderer/src \
+              renderer/ryty_gpu/tests/binding_command_memo_test.cpp -o /tmp/binding_command_memo_test
+          /tmp/binding_command_memo_test
+          g++ -O3 -std=c++20 -Wall -Wextra -Werror -I renderer/src \
+              renderer/ryty_gpu/tests/dynamic_binding_memo_test.cpp -o /tmp/dynamic_binding_memo_test
+          /tmp/dynamic_binding_memo_test
+          g++ -O1 -g -std=c++20 -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -I renderer/src renderer/ryty_gpu/tests/dynamic_binding_memo_test.cpp \
+              -o /tmp/dynamic_binding_memo_san
+          /tmp/dynamic_binding_memo_san
   windows-renderer:
     needs: host-test
     runs-on: windows-2022
