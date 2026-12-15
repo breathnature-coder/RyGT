@@ -197,3 +197,23 @@ fixed 4,000 / 8,000 / 64,000-live-set churn. No game FPS gain is assumed.
 
 Candidate is built independently and inherits PERF-SGT-904. The main branch
 remains at its last Windows-validated revision until candidates pass.
+
+### PERF-SGT-906: tune live load ceiling after CI comparison
+The first PERF-SGT-905 candidate (d5b3c35) passed all 300,000 churn and
+40,000 reverse-index checks, plus ASan/UBSan. GitHub Actions run 49431116011
+reported the following five-trial medians (ns/cycle, not real-game timing):
+
+| Live sets | Original | 50% backshift | Original rebuilds | New rebuilds |
+|---:|---:|---:|---:|---:|
+| 4,000 | 53.83 | 30.77 | 57 | 0 |
+| 8,000 | 60.19 | 62.04 | 29 | 0 |
+| 64,000 | 109.01 | 100.54 | 4 | 0 |
+
+The 8,000-item case had slightly higher median time, with only half as many
+slots as the original churn-expanded table. Try a 7/16 live-load ceiling
+(43.75%) to keep additional probe headroom, while still growing solely on
+live count. At the renderer's 200,000 live-set limit this requires no more
+slots than the original 50% threshold. The 8,000 and 64,000 cases may use
+twice the slots of the initial backshift candidate; this is an explicit
+CPU memory vs lookup latency tradeoff, not increased GPU allocation.
+Keep the first candidate and compare against the original in the next CI.

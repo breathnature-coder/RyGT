@@ -8,7 +8,7 @@ namespace Native {
 // PERF-GTS-376: the descriptor sets kept across command lists, found by the two halves of a
 // 128-bit hash of their key. One array, linear probing.
 // PERF-SGT-905: close the probe chain on deletion instead of accumulating tombstones.
-// At <=50% live load, ordinary XXH3 keys form short clusters. Churn no longer triggers a
+// At <=43.75% live load, ordinary XXH3 keys form short clusters. Churn no longer triggers a
 // whole-table rebuild under the descriptor cache lock; grow only for additional live sets.
 // Caller retains the same lock, set publication and GPU-tick retirement protocol.
 template <class Set>
@@ -43,7 +43,7 @@ public:
     }
 
     void Insert(std::uint64_t key, std::uint64_t check, std::uint64_t layout, Set set) {
-        if (count + 1 > slots.size() / 2) {
+        // PERF-SGT-906: leave extra headroom for a locally repaired probe chain.\n        // The initial 50% candidate was slightly slower at 8,000 live entries.\n        // 7/16 avoids that near-half-full case without growing past the former\n        // table's churn-expanded capacity in the measured workloads.\n        if (count + 1 > slots.size() / 2 - slots.size() / 16) {
             Rebuild(slots.size() * 2);
         }
         const std::size_t mask = slots.size() - 1;
