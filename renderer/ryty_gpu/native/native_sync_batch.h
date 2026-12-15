@@ -29,6 +29,43 @@ struct FullBarrierReceipt {
     void Invalidate() noexcept { *this = {}; }
 };
 
+// PERF-SGT-920: the feedback entry's complete image transitions can accompany
+// its full memory dependency only when no work or timestamp must appear between
+// them. The caller supplies plain, independently allocated image barriers;
+// chained sample-location transitions always retain the two-step route.
+struct FeedbackEntryBarrierProof {
+    bool enabled{};
+    bool ordered_deferred_list{};
+    bool gpu_timing{};
+    bool pending_writebacks{};
+    bool deferred_readers{};
+
+    constexpr bool MayCombine() const noexcept {
+        return enabled && ordered_deferred_list && !gpu_timing &&
+               !pending_writebacks && !deferred_readers;
+    }
+};
+
+template<class Barrier>
+bool PlainDistinctFeedbackImages(std::span<const Barrier> barriers) noexcept {
+    if (barriers.empty()) return false;
+    for (std::size_t i = 0; i < barriers.size(); ++i) {
+        if (!barriers[i].image || barriers[i].pNext) return false;
+        for (std::size_t j = 0; j < i; ++j) {
+            if (barriers[i].image == barriers[j].image) return false;
+        }
+    }
+    return true;
+}
+
+constexpr bool CombineFeedbackEntryBarrier(const FeedbackEntryBarrierProof& proof,
+                                           bool plain_distinct_images,
+                                           bool full_already_covered) noexcept {
+    // An adjacent receipt already eliminates the full command. In that case
+    // emit only the layout transition, without reintroducing a full dependency.
+    return proof.MayCombine() && plain_distinct_images && !full_already_covered;
+}
+
 // The native images here have independent allocations. For extra conservatism
 // require non-overlapping whole mip/layer subresources on BOTH sides; do not
 // combine self-copies, unrecognized ranges or copies across source changes.

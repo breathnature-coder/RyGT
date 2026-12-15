@@ -5259,7 +5259,23 @@ void DiagNotePassEnd(std::source_location where) {
 }
 #endif
 
-void NativeRenderer::GlobalBarrier([[maybe_unused]] std::source_location where) {
+// PERF-SGT-920: VMA-backed native images have independent allocations. A
+// feedback entry's image barrier preserves its full read/write access scopes;
+// do not combine if an intervening writeback, timestamp or deferred reader
+// could be recorded, or if command recording ownership is not the normal ring.
+Native::FeedbackEntryBarrierProof NativeRenderer::FeedbackBarrierProof(const Stream& s) const {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_FEEDBACK_BARRIER_BATCH");
+        return !(env && env[0] == '0');
+    }();
+    return {enabled, bool(s.cmd.Ring() && s.list && !ParallelRecordingRequested() &&
+                          !Scheduler::ThreadRing()),
+            bool(s.gpu_timing), !writebacks.empty() || writebacks_due,
+            !s.lds_readers.empty()};
+}
+
+void NativeRenderer::GlobalBarrier([[maybe_unused]] std::source_location where,
+                                   std::span<const vk::ImageMemoryBarrier2> feedback_entry) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::GlobalBarrier}; // DIAG-SGT-023
 #if !defined(NDEBUG)
     {
@@ -5288,6 +5304,10 @@ void NativeRenderer::GlobalBarrier([[maybe_unused]] std::source_location where) 
         !s.gpu_timing && writebacks.empty();
     const bool reused = can_reuse &&
         s.full_barrier_receipt.Matches(ring, s.list, s.serial, ring->Recorded());
+    // A nonempty span is supplied only by the plain (no pNext), distinct
+    // attachment feedback entry path. Recheck admission after EndRendering.
+    const bool combined = !feedback_entry.empty() &&
+        Native::CombineFeedbackEntryBarrier(FeedbackBarrierProof(s), true, reused);
     if (!reused) {
         const vk::MemoryBarrier2 barrier{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -5298,10 +5318,17 @@ void NativeRenderer::GlobalBarrier([[maybe_unused]] std::source_location where) 
         s.cmd.pipelineBarrier2(vk::DependencyInfo{
             .memoryBarrierCount = 1,
             .pMemoryBarriers = &barrier,
+            .imageMemoryBarrierCount = combined ? static_cast<u32>(feedback_entry.size()) : 0u,
+            .pImageMemoryBarriers = combined ? feedback_entry.data() : nullptr,
         }, where);
-        if (can_reuse) s.full_barrier_receipt.Remember(ring, s.list, s.serial, ring->Recorded());
-        else s.full_barrier_receipt.Invalidate();
+        // An image layout transition is itself a memory operation. Never
+        // advertise a combined barrier as an adjacent standalone full barrier.
+        if (can_reuse && !combined)
+            s.full_barrier_receipt.Remember(ring, s.list, s.serial, ring->Recorded());
+        else
+            s.full_barrier_receipt.Invalidate();
         NATIVE_DIAGNOSTIC(++stats.barriers);
+        if (combined) NATIVE_DIAGNOSTIC(++stats.feedback_entry_barriers_combined);
     } else {
         NATIVE_DIAGNOSTIC(++stats.global_barriers_reused);
     }
@@ -5312,6 +5339,16 @@ void NativeRenderer::GlobalBarrier([[maybe_unused]] std::source_location where) 
     s.read.clear();
     s.run_texels.Clear();
     FlushWritebacks();
+    if (!combined && !feedback_entry.empty()) {
+        // Keep the original full -> bookkeeping/writeback -> transition order.
+        s.cmd.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = static_cast<u32>(feedback_entry.size()),
+            .pImageMemoryBarriers = feedback_entry.data(),
+        }, where);
+        // In particular, do not leave any full-barrier receipt after a layout
+        // transition, even if the preceding full command was reused.
+        s.full_barrier_receipt.Invalidate();
+    }
 }
 
 void NativeRenderer::PassBarrier(std::source_location where) {
@@ -19154,7 +19191,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     if (depth_feedback.active || depth_feedback.read_only) feedback.push_back(targets.depth);
     const bool has_feedback = Native::BlocksParallelFeedback(!feedback.empty(), bool(depth_snapshot));
     const auto depth_read_layout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
-    const auto feedback_layout = [&](vk::ImageLayout from, vk::ImageLayout to) {
+    const auto feedback_layout = [&](vk::ImageLayout from, vk::ImageLayout to,
+                                     bool pending_full = false) {
         boost::container::static_vector<vk::ImageMemoryBarrier2, 9> barriers;
         for (const auto* entry : feedback) {
             const vk::ImageAspectFlags aspects = entry->info.props.is_depth
@@ -19199,6 +19237,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 entry->image->Desc().samples != locations.samples) {
                 continue;
             }
+            // The ring's plain dependency payload cannot own this chain. Keep
+            // the original two commands, and never move a multisample transition.
+            if (pending_full) GlobalBarrier();
             s.cmd.Run([barriers, locations, i](vk::CommandBuffer cmd) mutable {
                 std::array<vk::SampleLocationEXT, 64> storage;
                 const vk::SampleLocationsInfoEXT info =
@@ -19211,15 +19252,29 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             });
             return;
         }
+        if (pending_full) {
+            // PERF-SGT-920: do not fuse overlapping layout transitions. Color
+            // and depth views are already deduplicated by entry, but also
+            // check their actual image handles before using the combined path.
+            const std::span<const vk::ImageMemoryBarrier2> transitions{barriers.data(), barriers.size()};
+            if (Native::PlainDistinctFeedbackImages(transitions)) {
+                GlobalBarrier(std::source_location::current(), transitions);
+                return;
+            }
+            GlobalBarrier();
+        }
         s.cmd.pipelineBarrier2(vk::DependencyInfo{
             .imageMemoryBarrierCount = static_cast<u32>(barriers.size()),
             .pImageMemoryBarriers = barriers.data(),
         });
     };
     if (!feedback.empty()) {
-        GlobalBarrier();
+        // Without proof, issue the original full barrier BEFORE constructing
+        // layout barriers (writebacks and deferred work can intervene).
+        const bool pending_full = FeedbackBarrierProof(s).MayCombine();
+        if (!pending_full) GlobalBarrier();
         feedback_layout(vk::ImageLayout::eGeneral,
-                        vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT);
+                        vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT, pending_full);
         for (u32 cb = 0; cb < targets.colors.size(); ++cb) {
             if (std::ranges::find(feedback, targets.colors[cb]) != feedback.end()) {
                 targets.state.color_attachments[cb].image_layout =
@@ -29542,6 +29597,11 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
                  stats.global_barriers_reused, stats.source_copy_regions, stats.source_copy_commands);
     }
     stats.global_barriers_reused = stats.source_copy_regions = stats.source_copy_commands = 0;
+    if (stats.feedback_entry_barriers_combined) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-920: {} full/feedback layout barrier pairs combined",
+                 stats.feedback_entry_barriers_combined);
+    }
+    stats.feedback_entry_barriers_combined = 0;
     if (stats.depth_twin_direct || stats.depth_twin_staged) {
         LOG_INFO(Render_Vulkan, "PERF-SGT-917: {} direct depth twin copies, {} staged, {} intermediate copy payload bytes avoided",
                  stats.depth_twin_direct, stats.depth_twin_staged, stats.depth_twin_payload_avoided);

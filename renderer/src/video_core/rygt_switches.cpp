@@ -222,6 +222,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_REGION_REFRESH_UPLOAD_BATCH|flag|Memory & VRAM|on|1 = on, 0 = off|Reserve bounded groups of region refresh upload pages in the same chunk (PERF-SGT-911).",
     "RYGTSW1|SHADGT_REGION_REFRESH_SPARSE_STAGE|flag|Memory & VRAM|on|1 = on, 0 = off|Write only needed CPU snapshot spans into mapped upload memory, not every whole page (PERF-SGT-911).",
     "RYGTSW1|SHADGT_NATIVE_ADJACENT_BARRIERS|flag|Native recorder & sync|on|1 = on, 0 = off|Reuse only adjacent full barriers on the normal deferred list; preserve writebacks and dependency tracking (PERF-SGT-913).",
+    "RYGTSW1|SHADGT_NATIVE_FEEDBACK_BARRIER_BATCH|flag|Native recorder & sync|on|1 = on, 0 = off|Combine full memory and plain attachment feedback entry layout barriers when no work intervenes (PERF-SGT-920).",
     "RYGTSW1|SHADGT_NATIVE_SOURCE_COPY_BATCH|flag|Native recorder & sync|on|1 = on, 0 = off|Batch independent native source-image mip and layer copy regions without changing their order (PERF-SGT-913).",
     "RYGTSW1|SHADGT_NATIVE_SOURCE_COPY_DEDUP|flag|Native recorder & sync|on|1 = on, 0 = off|Skip exact duplicate mip/layer regions in a pending source-refresh copy batch (PERF-SGT-918; requires source copy batching).",
     "RYGTSW1|SHADGT_REGION_REFRESH_READ_BATCH|flag|Native recorder & sync|on|1 = on, 0 = off|Group contiguous guarded page reads, preserving both read passes and per-page fault retries (PERF-SGT-912).",

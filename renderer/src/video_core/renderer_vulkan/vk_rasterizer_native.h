@@ -594,7 +594,9 @@ private:
     bool ContinueSmallParallelPass(const RenderState& target, u32 reason, bool safe);
     void BeginRendering(const RenderState& state);
     /// DIAG-GTS-451: Diagnostics builds count full barriers by the line that asked for them.
-    void GlobalBarrier(std::source_location where = std::source_location::current());
+    Native::FeedbackEntryBarrierProof FeedbackBarrierProof(const Stream& s) const;
+    void GlobalBarrier(std::source_location where = std::source_location::current(),
+                       std::span<const vk::ImageMemoryBarrier2> feedback_entry = {});
     /// NAT-140: attachment writes before it finish before attachment access after it (a pass
     /// drawing into what an earlier pass drew), without waiting for anything else.
     void PassBarrier(std::source_location where = std::source_location::current());
@@ -2247,6 +2249,7 @@ private:
         // PERF-SGT-913: physically omitted barriers and batched image copies.
         u64 global_barriers_reused = 0, source_copy_regions = 0, source_copy_commands = 0;
         u64 source_copy_duplicates = 0; // PERF-SGT-918
+        u64 feedback_entry_barriers_combined = 0; // PERF-SGT-920
         // PERF-SGT-917: actual direct/staged recordings and omitted copy payload.
         u64 depth_twin_direct = 0, depth_twin_staged = 0, depth_twin_payload_avoided = 0;
 #endif

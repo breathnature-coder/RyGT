@@ -83,6 +83,84 @@ void CheckBarriers() {
               << " commands; 100000 randomized recording events passed\n";
 }
 
+void CheckFeedbackBarrierFusion() {
+    // Every input bit participates in admission; the chain/non-distinct
+    // condition and existing adjacent receipt must independently block fusion.
+    for (unsigned flags = 0; flags < 128; ++flags) {
+        const Native::FeedbackEntryBarrierProof proof{
+            bool(flags & 1), bool(flags & 2), bool(flags & 4),
+            bool(flags & 8), bool(flags & 16)};
+        const bool plain = flags & 32, covered = flags & 64;
+        const bool expected = flags == (1 | 2 | 32);
+        assert(Native::CombineFeedbackEntryBarrier(proof, plain, covered) == expected);
+    }
+    struct ImageBarrier {
+        int image;
+        const void* pNext = nullptr;
+        unsigned srcAccess = 3, dstAccess = 3, srcStages = 255, dstStages = 255;
+        unsigned oldLayout = 1, newLayout = 2;
+        bool operator==(const ImageBarrier&) const = default;
+    };
+    int chain{};
+    const std::array<ImageBarrier, 3> distinct{{{1}, {2}, {3}}};
+    const std::array<ImageBarrier, 2> duplicate{{{1}, {1}}};
+    const std::array<ImageBarrier, 2> chained{{{1}, {2, &chain}}};
+    const std::array<ImageBarrier, 1> invalid{{{0}}};
+    auto plain = [](const auto& images) {
+        return Native::PlainDistinctFeedbackImages(std::span<const ImageBarrier>{images});
+    };
+    assert(plain(distinct) && !plain(duplicate) && !plain(chained) && !plain(invalid));
+    assert(!Native::PlainDistinctFeedbackImages(std::span<const ImageBarrier>{}));
+
+    // Model the actual admission and emission path, including a previously
+    // emitted full receipt and a fallback requiring work between dependencies.
+    // The union of access scopes and exact layout barriers is unchanged;
+    // only the number of recorder calls changes. Never reuse a receipt after
+    // the final (possibly combined) layout transition.
+    struct Command {
+        bool full{};
+        std::vector<ImageBarrier> images;
+    };
+    Native::FullBarrierReceipt receipt;
+    Native::FeedbackEntryBarrierProof proof{true, true, false, false, false};
+    int ring{}, list{};
+    std::uint64_t position = 0;
+    auto record = [&](bool covered, bool between, const auto& images) {
+        std::vector<Command> commands;
+        if (covered) receipt.Remember(&ring, &list, 7, position);
+        else receipt.Invalidate();
+        proof.pending_writebacks = between;
+        const bool reused = !between && receipt.Matches(&ring, &list, 7, position);
+        const bool combined = Native::CombineFeedbackEntryBarrier(proof, plain(images), reused);
+        unsigned logical_full = reused ? 1 : 0;
+        const auto emit = [&](bool full, bool layout) {
+            if (full) ++logical_full;
+            auto& command = commands.emplace_back();
+            command.full = full;
+            if (layout) command.images.assign(images.begin(), images.end());
+            ++position;
+            if (full && !layout) receipt.Remember(&ring, &list, 7, position);
+            else receipt.Invalidate();
+        };
+        if (!reused) emit(true, combined);
+        if (between) ++position; // independent recorded writeback
+        if (!combined) emit(false, true);
+        assert(logical_full == 1);
+        assert(!receipt.Matches(&ring, &list, 7, position));
+        assert(commands.back().images == std::vector<ImageBarrier>(images.begin(), images.end()));
+        return commands.size();
+    };
+    assert(record(false, false, distinct) == 1); // full + 3 image barriers
+    assert(record(true, false, distinct) == 1);  // just image barriers (full was covered)
+    assert(record(false, true, distinct) == 2);  // keep writeback between calls
+    assert(record(false, false, duplicate) == 2);
+    assert(record(false, false, chained) == 2);
+    for (unsigned n = 0; n < 1000; ++n)
+        assert(record(false, false, distinct) == 1);
+    std::cout << "PERF-SGT-920: 128 admission combinations; 1000 eligible feedback entries "
+                 "2000 -> 1000 barrier calls; exact image dependencies and receipt invalidation passed\n";
+}
+
 std::size_t CheckCopies(std::span<const Transfer> expected) {
     constexpr int dst = 9;
     Native::ImageSubresourceCopyBatch<int, Copy> batch(dst);
@@ -250,6 +328,7 @@ void CheckDedup() {
 }
 int main() {
     CheckBarriers();
+    CheckFeedbackBarrierFusion();
     CheckImages();
     CheckDedup();
 }
