@@ -45,6 +45,7 @@
 #include "ryty_gpu/native/writeback_plan.h"
 #include "ryty_gpu/native/page_download_ranges.h"
 #include "ryty_gpu/native/region_refresh_copy_batch.h"
+#include "ryty_gpu/native/region_refresh_upload.h"
 #include "ryty_gpu/native/recent_gpu_writes.h"
 #include "ryty_gpu/native/safe_page_snapshot.h"
 #include "ryty_gpu/native/upload_cause.h"
@@ -8159,17 +8160,77 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         }
     }
     Stream& s = Begin();
+    // PERF-SGT-911: allocate bounded groups of page slots from the same
+    // upload chunk. Fit the existing chunk's tail before taking another;
+    // if a speculative group cannot be allocated, retry individual pages.
+    // Keep all reservation failures before dirty-state consumption.
+    static const bool batch_upload = [] {
+        const char* env = std::getenv("SHADGT_REGION_REFRESH_UPLOAD_BATCH");
+        return !(env && env[0] == '0');
+    }();
+    static const bool sparse_stage = [] {
+        const char* env = std::getenv("SHADGT_REGION_REFRESH_SPARSE_STAGE");
+        return !(env && env[0] == '0');
+    }();
+    const auto upload_bytes = [&](size_t i) -> u64 {
+        return ((refresh[i].remapped && !refresh[i].cpu_whole) || refresh[i].download_only)
+            ? 0 : std::min<u64>(4096, region.end - pages[i]);
+    };
+    const auto allocate_page = [&](size_t i) {
+        bool valid = false;
+        NATIVE_DIAGNOSTIC(++stats.region_refresh_upload_alloc_calls);
+        std::tie(refresh[i].upload, refresh[i].upload_offset, refresh[i].mapped) =
+            Allocate(upload_bytes(i), 4, &valid);
+        return valid;
+    };
     try {
         Native::ReserveAdditional(s.imported_view_leases, lease_count);
-        for (size_t i = 0; i < pages.size(); ++i) {
-            if ((refresh[i].remapped && !refresh[i].cpu_whole) || refresh[i].download_only) continue;
-            bool valid = false;
-            std::tie(refresh[i].upload, refresh[i].upload_offset, refresh[i].mapped) =
-                Allocate(std::min<u64>(4096, region.end - pages[i]), 4, &valid);
-            if (!valid) {
-                UNREACHABLE_MSG("native region refresh upload allocation failed");
+        for (size_t i = 0; i < pages.size();) {
+            if (!upload_bytes(i)) { ++i; continue; }
+            if (!batch_upload) {
+                if (!allocate_page(i++)) {
+                    UNREACHABLE_MSG("native region refresh upload allocation failed");
+                    return;
+                }
+                continue;
+            }
+            const u64 cap = NativeRegionUploadStep(UINT64_MAX, ChunkSize());
+            u64 limit = cap;
+            if (!s.chunks.empty()) {
+                const auto offset = Common::AlignUp(s.chunk_used, u64{16});
+                const auto capacity = s.chunks.back().buffer->Size();
+                if (offset <= capacity && upload_bytes(i) <= capacity - offset)
+                    limit = std::min(limit, capacity - offset);
+            }
+            const auto group = Native::PlanRegionRefreshUploadGroup(i, pages.size(), limit, upload_bytes);
+            if (group.pages == 0) {
+                UNREACHABLE_MSG("native region refresh upload group cannot fit a page");
                 return;
             }
+            bool valid = false;
+            if (group.pages > 1) {
+                NATIVE_DIAGNOSTIC(++stats.region_refresh_upload_alloc_calls);
+                const auto [buffer, offset, mapped] = Allocate(group.bytes, 4, &valid, true);
+                if (valid) {
+                    Native::VisitRegionRefreshUploadGroup(group, upload_bytes,
+                        [&](size_t page, u64 local, u64) {
+                            refresh[page].upload = buffer;
+                            refresh[page].upload_offset = offset + local;
+                            refresh[page].mapped = mapped + local;
+                        });
+                } else {
+                    NATIVE_DIAGNOSTIC(++stats.region_refresh_upload_fallbacks);
+                }
+            }
+            if (!valid) {
+                for (size_t page = group.first; page < group.end; ++page) {
+                    if (upload_bytes(page) && !allocate_page(page)) {
+                        UNREACHABLE_MSG("native region refresh upload allocation failed");
+                        return;
+                    }
+                }
+            }
+            i = group.end;
         }
     } catch (...) {
         UNREACHABLE_MSG("native region refresh allocation failed");
@@ -8253,8 +8314,14 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                 return;
             }
         }
-        if (!refresh[i].download_only)
-            std::memcpy(refresh[i].mapped, cpu_copy.get() + i * 4096, bytes); // PERF-GTS-390
+        if (!refresh[i].download_only) {
+            NATIVE_DIAGNOSTIC(++stats.region_refresh_upload_pages);
+            NATIVE_DIAGNOSTIC(stats.region_refresh_stage_full_bytes += bytes);
+            if (!sparse_stage) {
+                std::memcpy(refresh[i].mapped, cpu_copy.get() + i * 4096, bytes); // PERF-GTS-390
+                NATIVE_DIAGNOSTIC(stats.region_refresh_stage_written_bytes += bytes);
+            }
+        }
     }
     if (imported_batch) {
         for (auto& part : imported_batch->parts)
@@ -8321,6 +8388,16 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         // copy executes. Upload exactly the bytes compared below from storage
         // retained by this stream until GPU completion, not from the live pages.
         const u64 offset = from - pages[index];
+        if (sparse_stage) {
+            // PERF-SGT-911: use only the stable, post-watch CPU snapshot.
+            // Populate each needed span before recording its GPU copy; no
+            // uploaded bytes are read back to compare or inspect them.
+            const auto stage = Native::RegionRefreshStageRange(upload_bytes(index), offset, bytes);
+            ASSERT_MSG(stage.bytes != 0, "native region refresh snapshot staging outside page");
+            std::memcpy(refresh[index].mapped + stage.offset,
+                        cpu_copy.get() + index * 4096 + stage.offset, stage.bytes);
+            NATIVE_DIAGNOSTIC(stats.region_refresh_stage_written_bytes += stage.bytes);
+        }
         emit_copy(refresh[index].upload,
                   vk::BufferCopy{.srcOffset = refresh[index].upload_offset + offset,
                                  .dstOffset = from - region.begin, .size = bytes});
@@ -29301,6 +29378,15 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     }
     stats.region_refresh_import_requests = stats.region_refresh_import_validate_only = 0;
     stats.region_refresh_import_parts = stats.region_refresh_import_fallbacks = 0;
+    if (stats.region_refresh_upload_pages || stats.region_refresh_upload_alloc_calls) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-911: {} upload pages, {} reservations, {} group retries; staged {} of {} full-page bytes",
+                 stats.region_refresh_upload_pages, stats.region_refresh_upload_alloc_calls,
+                 stats.region_refresh_upload_fallbacks, stats.region_refresh_stage_written_bytes,
+                 stats.region_refresh_stage_full_bytes);
+    }
+    stats.region_refresh_upload_pages = stats.region_refresh_upload_alloc_calls = 0;
+    stats.region_refresh_upload_fallbacks = stats.region_refresh_stage_written_bytes = 0;
+    stats.region_refresh_stage_full_bytes = 0;
     stats.region_refresh_pages = stats.region_refresh_ns = 0;
     stats.guest_buffer_calls = stats.guest_buffer_ns = 0;
     stats.mirror_binds = stats.mirrors_made = stats.mirror_made_bytes = stats.mirrors_dropped = 0;

@@ -2231,6 +2231,10 @@ private:
         // PERF-SGT-910: imported-view lease preflight.
         u64 region_refresh_import_requests = 0, region_refresh_import_validate_only = 0;
         u64 region_refresh_import_parts = 0, region_refresh_import_fallbacks = 0;
+        // PERF-SGT-911: upload reservation and host staging bytes.
+        u64 region_refresh_upload_pages = 0, region_refresh_upload_alloc_calls = 0;
+        u64 region_refresh_upload_fallbacks = 0, region_refresh_stage_written_bytes = 0;
+        u64 region_refresh_stage_full_bytes = 0;
 #endif
         u64 region_partial_pages = 0, region_partial_bytes = 0; ///< FIX-173
         u64 region_whole_pages = 0, region_writebacks = 0;       ///< FIX-194
