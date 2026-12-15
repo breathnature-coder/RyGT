@@ -38,6 +38,7 @@
 #include "ryty_gpu/native/descriptor_pool_reuse.h"
 #include "ryty_gpu/native/epoch_lookup_memo.h"
 #include "ryty_gpu/native/descriptor_update_batch.h"
+#include "ryty_gpu/native/descriptor_bind_run.h"
 #include "ryty_gpu/native/upload_phase_trace.h"
 #include "ryty_gpu/native/region_init_gaps.h"
 #include "ryty_gpu/native/mirror_growth_copy.h"
@@ -15692,20 +15693,30 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         capture.sets=sets;
         return;
     }
-    std::array<vk::DescriptorSet, Shader::Backend::MaxDescriptorSets> bind_run{};
-    u32 bind_first = 0, bind_count = 0;
-    const auto flush_bind_run = [&] {
-        if (!bind_count) return;
+    // PERF-SGT-916: record adjacent ordinary and dynamic sets in one Vulkan bind.
+    Native::DescriptorBindRun<vk::DescriptorSet, Shader::Backend::MaxDescriptorSets> bind_run;
+    const auto emit_bind_run = [&](u32 first, std::span<const vk::DescriptorSet> values,
+                                   std::span<const u32> offsets) {
         trace.Next(8);
-        cmdbuf.bindDescriptorSets(bind_point, pipeline.GetLayout(), bind_first,
-                                  vk::ArrayProxy<const vk::DescriptorSet>{bind_count, bind_run.data()}, {});
-        if (alloc_diag) { descriptor_bind_sets[alloc_kind] += bind_count; ++descriptor_bind_runs[alloc_kind]; if (bind_count > 1) ++descriptor_bind_multi[alloc_kind]; }
-        if (reuse) {
-            for (u32 i = 0; i < bind_count; ++i)
-                s.binding_commands.NoteSet(bind_first + i, bind_run[i]);
+        cmdbuf.bindDescriptorSets(bind_point, pipeline.GetLayout(), first,
+                                  vk::ArrayProxy<const vk::DescriptorSet>{u32(values.size()), values.data()},
+                                  vk::ArrayProxy<const u32>{u32(offsets.size()), offsets.data()});
+        if (alloc_diag) {
+            descriptor_bind_sets[alloc_kind] += values.size();
+            ++descriptor_bind_runs[alloc_kind];
+            if (values.size() > 1) ++descriptor_bind_multi[alloc_kind];
         }
-        bind_count = 0;
+        if (reuse) {
+            for (u32 i = 0; i < values.size(); ++i) {
+                const auto index = first + i;
+                const auto& per_set = dynamic_offsets[index];
+                if (per_set.empty()) s.binding_commands.NoteSet(index, values[i]);
+                else s.binding_commands.NoteDynamicSet(index, values[i],
+                    {per_set.data(), per_set.size()});
+            }
+        }
     };
+    const auto flush_bind_run = [&] { bind_run.Flush(emit_bind_run); };
     // PERF-GTS-371 (SHADGT_ASYNC_DESCRIPTOR_UPDATES=1): a race draw allocates and writes about two
     // new descriptor sets (1,040,164 sets for 514,080 draws in 10 s, 3% reused), each write a
     // driver call on the recorder. The sets are new, so nothing binds them before the binds
@@ -15760,22 +15771,14 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
             else if (reuse) s.binding_commands.ForgetSet(index);
         },
         [&](u32 index,vk::DescriptorSet set) {
-            if (const auto& offsets = dynamic_offsets[index]; !offsets.empty()) {
-                // PERF-SGT-904: the same set with other offsets is another
-                // binding. Skip only exact, already-recorded dynamic state.
-                flush_bind_run();
-                const std::span<const u32> values{offsets.data(), offsets.size()};
-                if (reuse && s.binding_commands.SameDynamicSet(index, set, values)) return;
-                trace.Next(8);
-                cmdbuf.bindDescriptorSets(bind_point, pipeline.GetLayout(), index, set,
-                    vk::ArrayProxy<const u32>{static_cast<u32>(offsets.size()), offsets.data()});
-                if (reuse) s.binding_commands.NoteDynamicSet(index, set, values);
+            const auto& offsets = dynamic_offsets[index];
+            const std::span<const u32> values{offsets.data(), offsets.size()};
+            // PERF-SGT-904: skip only exact, already-recorded dynamic state.
+            if (reuse && (values.empty() ? s.binding_commands.SameSet(index, set)
+                                         : s.binding_commands.SameDynamicSet(index, set, values))) {
                 return;
             }
-            if (reuse && s.binding_commands.SameSet(index, set)) return;
-            if (bind_count && index != bind_first + bind_count) flush_bind_run();
-            if (!bind_count) bind_first = index;
-            bind_run[bind_count++] = set;
+            bind_run.Append(index, set, values, emit_bind_run);
         });
     flush_bind_run();
 }

@@ -6,6 +6,7 @@
 #include <boost/container/static_vector.hpp>
 #include "video_core/renderer_vulkan/descriptor_write_groups.h"
 #include "ryty_gpu/native/descriptor_update_batch.h"
+#include "ryty_gpu/native/descriptor_bind_run.h"
 
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -65,10 +66,21 @@ void Pipeline::BindResources(DescriptorWrites& set_writes, const WriteSets& writ
         sets[set] = desc_set;
         Native::AppendDescriptorUpdates(writes,desc_set,updates);
     }
+    // PERF-SGT-916: normal (non-native) descriptors also share contiguous binds.
+    Native::DescriptorBindRun<vk::DescriptorSet, Shader::Backend::MaxDescriptorSets, 0> run;
+    const auto emit = [&](u32 first, std::span<const vk::DescriptorSet> values,
+                           std::span<const u32>) {
+        cmdbuf.bindDescriptorSets(bind_point, *pipeline_layout, first,
+            vk::ArrayProxy<const vk::DescriptorSet>{u32(values.size()), values.data()}, {});
+    };
     Native::CommitDescriptorBatch(updates,sets,push_set,by_set,
         [&](const auto& all){instance.GetDevice().updateDescriptorSets(all,{});},
-        [&](u32 set,const auto& writes){cmdbuf.pushDescriptorSetKHR(bind_point,*pipeline_layout,set,writes);},
-        [&](u32 set,vk::DescriptorSet value){cmdbuf.bindDescriptorSets(bind_point,*pipeline_layout,set,value,{});});
+        [&](u32 set,const auto& writes){
+            run.Flush(emit);
+            cmdbuf.pushDescriptorSetKHR(bind_point,*pipeline_layout,set,writes);
+        },
+        [&](u32 set,vk::DescriptorSet value){run.Append(set, value, {}, emit);});
+    run.Flush(emit);
 }
 
 std::string Pipeline::GetDebugString() const {

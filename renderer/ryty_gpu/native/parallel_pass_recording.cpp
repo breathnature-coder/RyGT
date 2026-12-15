@@ -1,4 +1,5 @@
 #include "ryty_gpu/native/parallel_pass_recording.h"
+#include "ryty_gpu/native/descriptor_bind_run.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vertex_input_equal.h"
@@ -206,16 +207,21 @@ static bool RecordPassImpl(const Vulkan::CmdBuf& commands,const Vulkan::Instance
 #endif
             }
             commands.pushConstants(draw.layout,flags,0u,sizeof(draw.push),&draw.push);
-            std::array<vk::DescriptorSet,Shader::Backend::MaxDescriptorSets> run{};u32 first=0,count=0;
+            // PERF-SGT-916: identical batching for captured/late-bound worker draws.
+            Native::DescriptorBindRun<vk::DescriptorSet, Shader::Backend::MaxDescriptorSets> run;
 #if !defined(NDEBUG)
             const auto t_desc_start=probe.Start();
 #endif
-            const auto flush=[&] {if(count){commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,draw.layout,first,
-                vk::ArrayProxy<const vk::DescriptorSet>{count,run.data()},{});count=0;
+            const auto emit = [&](u32 first, std::span<const vk::DescriptorSet> sets,
+                                   std::span<const u32> offsets) {
+                commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, draw.layout, first,
+                    vk::ArrayProxy<const vk::DescriptorSet>{u32(sets.size()), sets.data()},
+                    vk::ArrayProxy<const u32>{u32(offsets.size()), offsets.data()});
 #if !defined(NDEBUG)
                 if(probe.enabled) ++probe.local.descriptor_flush_count;
 #endif
-            }};
+            };
+            const auto flush = [&] { run.Flush(emit); };
             // PERF-GTS-398: this thread looks the sets up when the packet asks for it.
             std::array<vk::DescriptorSet,Shader::Backend::MaxDescriptorSets> late_sets;
             std::array<u8,Shader::Backend::MaxDescriptorSets> late_counts;
@@ -234,12 +240,11 @@ static bool RecordPassImpl(const Vulkan::CmdBuf& commands,const Vulkan::Instance
                     flush();const auto writes=draw.push_writes->Writes();
                     commands.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics,draw.layout,i,
                         vk::ArrayProxy<const vk::WriteDescriptorSet>{static_cast<u32>(writes.size()),writes.data()});
-                } else if((*bound_sets)[i] && dynamic) {
-                    // As the serial recorder: a set with dynamic buffers is bound alone, with its offsets.
-                    flush();
-                    commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,draw.layout,i,(*bound_sets)[i],
-                        vk::ArrayProxy<const u32>{dynamic,bound_offsets+dynamic_at});
-                } else if((*bound_sets)[i]) {if(count && i!=first+count)flush();if(!count)first=i;run[count++]=(*bound_sets)[i];}
+                } else if((*bound_sets)[i]) {
+                    const auto offsets = dynamic ? std::span<const u32>{bound_offsets + dynamic_at, dynamic}
+                                                 : std::span<const u32>{};
+                    run.Append(i, (*bound_sets)[i], offsets, emit);
+                }
                 dynamic_at+=dynamic;
             }
             flush();
