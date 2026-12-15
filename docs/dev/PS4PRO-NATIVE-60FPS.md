@@ -178,3 +178,22 @@ new-set handle recycling, and large-array fallback. A synthetic 10,000 identical
 bind sequence is expected to issue a single command. This is a command-count
 test, not a measured game FPS improvement. The candidate branch gets the
 same Windows CI as the main performance branch; promote only after checks.
+
+## PERF-SGT-905: descriptor table churn without tombstone rebuilds (candidate)
+The kept descriptor hash table (PERF-GTS-376) is accessed under the binder /
+parallel shared lock. Deletion formerly left tombstones; repeated churn could
+rebuild or double the entire table despite unchanged live count. Repair the
+affected circular probe chain locally on deletion instead. Only move a slot
+whose home-to-current probe path crosses the hole; both 64-bit hash halves,
+key/layout/set values, collision behavior, and <=50% live load are retained.
+Growth is driven by live count, not deleted slots. This changes neither the
+reverse index, cache admission/limit nor GPU-tick set/pool retirement.
+A very long collision cluster can increase an individual erase cost; normal
+128-bit XXH3 hashes should distribute well. CI exercises adversarial wraparound,
+300,000 mixed churn operations against the original, full lookups, growth,
+clear, and 40,000 reverse-index lifetime transitions. The synthetic benchmark
+compares median erase+insert+lookup cycle time and full-table rebuilds under
+fixed 4,000 / 8,000 / 64,000-live-set churn. No game FPS gain is assumed.
+
+Candidate is built independently and inherits PERF-SGT-904. The main branch
+remains at its last Windows-validated revision until candidates pass.

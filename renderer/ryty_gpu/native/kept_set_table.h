@@ -6,25 +6,27 @@
 
 namespace Native {
 // PERF-GTS-376: the descriptor sets kept across command lists, found by the two halves of a
-// 128-bit hash of their key. One array, linear probing: a lookup reads one cache line in the
-// common case (the node map it replaces read the bucket, the node and the key's words).
+// 128-bit hash of their key. One array, linear probing.
+// PERF-SGT-905: close the probe chain on deletion instead of accumulating tombstones.
+// At <=50% live load, ordinary XXH3 keys form short clusters. Churn no longer triggers a
+// whole-table rebuild under the descriptor cache lock; grow only for additional live sets.
+// Caller retains the same lock, set publication and GPU-tick retirement protocol.
 template <class Set>
 class KeptSetTable {
-    enum : std::uint8_t { Empty, Full, Removed };
     struct Slot {
         std::uint64_t key = 0, check = 0, layout = 0;
         Set set{};
-        std::uint8_t state = Empty;
+        bool occupied = false;
     };
     std::vector<Slot> slots;
-    std::size_t count = 0, removed = 0;
+    std::size_t count = 0;
 
     void Rebuild(std::size_t capacity) {
         std::vector<Slot> old(capacity);
         old.swap(slots);
-        count = removed = 0;
+        count = 0;
         for (const auto& slot : old) {
-            if (slot.state == Full) Insert(slot.key, slot.check, slot.layout, slot.set);
+            if (slot.occupied) Insert(slot.key, slot.check, slot.layout, slot.set);
         }
     }
 
@@ -35,20 +37,19 @@ public:
         const std::size_t mask = slots.size() - 1;
         for (std::size_t i = key & mask;; i = (i + 1) & mask) {
             const auto& slot = slots[i];
-            if (slot.state == Empty) return {};
-            if (slot.state == Full && slot.key == key && slot.check == check) return slot.set;
+            if (!slot.occupied) return {};
+            if (slot.key == key && slot.check == check) return slot.set;
         }
     }
 
     void Insert(std::uint64_t key, std::uint64_t check, std::uint64_t layout, Set set) {
-        if ((count + removed + 1) * 2 > slots.size()) {
-            Rebuild((count + 1) * 4 > slots.size() ? slots.size() * 2 : slots.size());
+        if (count + 1 > slots.size() / 2) {
+            Rebuild(slots.size() * 2);
         }
         const std::size_t mask = slots.size() - 1;
         std::size_t i = key & mask;
-        while (slots[i].state == Full) i = (i + 1) & mask;
-        if (slots[i].state == Removed) --removed;
-        slots[i] = {key, check, layout, set, Full};
+        while (slots[i].occupied) i = (i + 1) & mask;
+        slots[i] = {key, check, layout, set, true};
         ++count;
     }
 
@@ -56,17 +57,27 @@ public:
     bool Erase(std::uint64_t key, std::uint64_t check, Set& set, std::uint64_t& layout) {
         const std::size_t mask = slots.size() - 1;
         for (std::size_t i = key & mask;; i = (i + 1) & mask) {
-            auto& slot = slots[i];
-            if (slot.state == Empty) return false;
-            if (slot.state == Full && slot.key == key && slot.check == check) {
-                set = slot.set;
-                layout = slot.layout;
-                slot.state = Removed;
-                slot.set = Set{};
-                --count;
-                ++removed;
-                return true;
+            const auto& slot = slots[i];
+            if (!slot.occupied) return false;
+            if (slot.key != key || slot.check != check) continue;
+            set = slot.set;
+            layout = slot.layout;
+            --count;
+            // Move a following entry only if the hole is on its circular
+            // probe path (including clusters that wrap at the end).
+            // Each moved entry creates the next hole; the final empty slot
+            // ends the scan. Lookups still stop at the first empty slot.
+            std::size_t hole = i;
+            for (std::size_t j = (i + 1) & mask; slots[j].occupied; j = (j + 1) & mask) {
+                const std::size_t home = slots[j].key & mask;
+                if (((hole - home) & mask) < ((j - home) & mask)) {
+                    slots[hole] = slots[j];
+                    hole = j;
+                }
             }
+            slots[hole].occupied = false;
+            slots[hole].set = Set{};
+            return true;
         }
     }
 
@@ -74,9 +85,14 @@ public:
         return count;
     }
 
+    /// Table size, for churn regression tests (not used on the renderer hot path).
+    std::size_t SlotCount() const {
+        return slots.size();
+    }
+
     void Clear() {
         slots.assign(std::size_t{1} << 14, Slot{});
-        count = removed = 0;
+        count = 0;
     }
 };
 } // namespace Native
