@@ -26,6 +26,7 @@
 #include "common/types.h"
 #include "ryty_gpu/native/recent_fills.h"
 #include "ryty_gpu/native/rhi/rhi.h"
+#include "ryty_gpu/native/local_upload_barrier_batch.h"
 #include "video_core/renderer_vulkan/sample_locations.h"
 #include "video_core/texture_cache/image_info.h"
 
@@ -260,7 +261,9 @@ public:
     explicit ImageRegistry(Rhi::Device& device);
     ~ImageRegistry();
     // Recorder-only. Reuse is ordered by barriers on the same graphics queue.
-    Rhi::Buffer* AcquireUploadGatherScratch(Rhi::CommandList& list, u64 size);
+    // PERF-SGT-921: optionally include an adjacent source wait in the same barrier.
+    Rhi::Buffer* AcquireUploadGatherScratch(Rhi::CommandList& list, u64 size,
+                                           u32 extra_wait = Rhi::ScopeNone);
 
 
     /// NAT-100: images are made by `factory` instead of from the RHI description (native mode
@@ -284,6 +287,7 @@ public:
         u8 kind = 0; ///< FIX-153 (diagnosis): see ImageEntry::upload_kind
         bool guest_writes_tracked = false;
         std::vector<std::unique_ptr<Rhi::Buffer>> keep; ///< alive until the GPU used them
+        UntileScratchOrderReceipt untile_order; ///< PERF-SGT-921, this upload only
     };
     void SetUploadSource(std::function<UploadSource(const ImageEntry&, Rhi::CommandList&)> source) {
         upload_source = std::move(source);
@@ -291,6 +295,9 @@ public:
     struct UploadStats {
         std::atomic<u64> gpu, cpu, unchanged;
         std::atomic<u64> scratch_created, scratch_reused, scratch_transient;
+#ifndef NDEBUG
+        std::atomic<u64> local_gather_barriers_merged{0}, untile_barriers_reused{0}; // PERF-SGT-921
+#endif
         std::atomic<u64> sanitized; ///< FIX-204
     };
     /// DIAG-197 (diagnosis): the textures uploaded most since the last report, by bytes.

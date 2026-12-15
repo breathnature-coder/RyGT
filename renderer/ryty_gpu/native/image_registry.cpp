@@ -2186,7 +2186,8 @@ const Rhi::Pipeline* ImageRegistry::TilingPipeline(const VideoCore::ImageInfo& i
     return result;
 }
 
-Rhi::Buffer* ImageRegistry::AcquireUploadGatherScratch(Rhi::CommandList& list, u64 size) {
+Rhi::Buffer* ImageRegistry::AcquireUploadGatherScratch(Rhi::CommandList& list, u64 size,
+                                                      u32 extra_wait) {
     const u64 capacity = UploadScratchCapacity(size);
     if (!capacity) return nullptr;
     if (!upload_gather_scratch || upload_gather_scratch->Size() < size) {
@@ -2199,7 +2200,7 @@ Rhi::Buffer* ImageRegistry::AcquireUploadGatherScratch(Rhi::CommandList& list, u
         upload_gather_scratch = std::move(larger);
     }
     // Finish the previous upload's reads before overwriting the gathered bytes.
-    list.Barrier(Rhi::ScopeCompute | Rhi::ScopeTransfer, Rhi::ScopeTransfer);
+    list.Barrier(UploadGatherWaitScope(extra_wait), Rhi::ScopeTransfer);
     return upload_gather_scratch.get();
 }
 
@@ -2267,6 +2268,14 @@ static bool ImplausibleTinyFloatTexture(const ImageEntry& entry) {
 }
 
 void ImageRegistry::ReportUploadTally() {
+#ifndef NDEBUG
+    const u64 gathers = upload_stats.local_gather_barriers_merged.exchange(0);
+    const u64 untiles = upload_stats.untile_barriers_reused.exchange(0);
+    if (gathers || untiles) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-921: {} local gather barriers merged, {} untile scratch waits reused",
+                 gathers, untiles);
+    }
+#endif
     std::vector<const UploadTally*> top;
     u64 total_bytes = 0, total_uploads = 0;
     for (const auto& [entry, tally] : upload_tally) {
@@ -2620,9 +2629,19 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
             // WAR dependency: the preceding copy must finish reading shared scratch
             // before this dispatch overwrites it. All uses are on the recording queue.
             trace.Next(10);
-            if (!temporary) {
+            // PERF-SGT-921: the local tiled source's last barrier already
+            // provides this WAR dependency if it covered these stages on this
+            // list. Between upload_source and here only CPU-side staging,
+            // pipeline/parameter lookup and buffer allocation were performed.
+            // All other sources, and a different effective buffer, keep the wait.
+            if (NeedsUntileScratchBarrier(!temporary, gpu_source.untile_order, &list, bytes)) {
                 list.Barrier(Rhi::ScopeTransfer | Rhi::ScopeCompute, Rhi::ScopeCompute);
             }
+#ifndef NDEBUG
+            else if (!temporary) {
+                ++upload_stats.untile_barriers_reused;
+            }
+#endif
             list.BindPipeline(untile);
             const std::array<Rhi::Binding, 3> bindings{{
                 {.slot = 0, .type = Rhi::BindingType::StorageBuffer, .buffer = bytes,

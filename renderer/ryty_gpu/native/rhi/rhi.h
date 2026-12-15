@@ -23,6 +23,7 @@
 #include <string_view>
 
 #include "common/types.h"
+#include "ryty_gpu/native/rhi/barrier_scope.h"
 
 namespace Native::Rhi {
 
@@ -395,16 +396,6 @@ struct DynamicDepthStencilState {
 enum class CommandListLevel : u8 {
     Primary,   ///< submitted with Queue::Submit
     Secondary, ///< run inside another API's command buffer (see NativeHandle, MarkExecuted)
-};
-
-/// What a barrier waits for and what it holds back (global: all resources).
-enum BarrierScope : u32 {
-    ScopeNone = 0,
-    ScopeDraw = 1 << 0,     ///< vertex .. colour/depth output of draws
-    ScopeCompute = 1 << 1,  ///< compute shaders
-    ScopeTransfer = 1 << 2, ///< copies and clears
-    ScopeHost = 1 << 3,     ///< CPU access of mapped memory
-    ScopeAll = 0xf,
 };
 
 struct BufferImageCopy {
