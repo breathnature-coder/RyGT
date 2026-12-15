@@ -13,6 +13,7 @@
 #include "shader_recompiler/runtime_info.h"
 #include "common/logging/log.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/pipeline_cache_hot_path.h"
 
 #include <boost/container/small_vector.hpp>
 
@@ -63,13 +64,18 @@ public:
              bool is_compute = false);
     virtual ~Pipeline();
 
+    // PERF-SGT-923: exclusive cache use and shared-lookup use have independent
+    // stamps, as before, without a second hash lookup for every draw/dispatch.
     void NoteRetentionUse(std::chrono::steady_clock::time_point now) const {
-        retention_use.store(now.time_since_epoch().count(), std::memory_order_relaxed);
+        retention_stamp.NoteParallelUse(now);
     }
 
-    std::chrono::steady_clock::time_point LastRetentionUse() const {
-        return std::chrono::steady_clock::time_point{std::chrono::steady_clock::duration{
-            retention_use.load(std::memory_order_relaxed)}};
+    void NoteCacheRetentionUse(std::chrono::steady_clock::time_point now) {
+        retention_stamp.NoteCacheUse(now);
+    }
+
+    auto LastCacheRetentionUse() const {
+        return retention_stamp.LastCacheUse();
     }
 
     vk::Pipeline Handle() const noexcept {
@@ -135,7 +141,7 @@ public:
                        const Shader::PushData& push_data) const;
 
 protected:
-    mutable std::atomic<std::chrono::steady_clock::duration::rep> retention_use{0};
+    mutable PipelineRetentionStamp retention_stamp;
     [[nodiscard]] std::string GetDebugString() const;
 
     const Instance& instance;

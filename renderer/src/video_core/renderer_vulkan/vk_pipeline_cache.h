@@ -564,9 +564,7 @@ private:
     } race_report;
     void ReportRaceMissing(std::chrono::steady_clock::time_point now);
     tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<GraphicsPipeline>> graphics_pipelines;
-    /// PERF-SGT-026: written for every draw's pipeline.
-    tsl::robin_map<const Pipeline*, std::chrono::steady_clock::time_point, Common::PointerHash>
-        pipeline_last_use;
+    // PERF-SGT-923: per-pipeline use timestamps now live on Pipeline itself.
     std::chrono::steady_clock::time_point retention_now{std::chrono::steady_clock::now()};
     std::chrono::steady_clock::time_point retention_last_scan{};
     /// NAT-031: what a key is computed in. The command and recorder threads use the cache's own

@@ -6617,7 +6617,8 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
     // PERF-GT7-017: avoid creating and erasing a placeholder for each draw while
     // its optional asynchronous pipeline is still building. Required draws and
     // completed builds continue through the normal lookup and installation path.
-    if (CompileMode() == 2 && !graphics_pipelines.contains(S().graphics_key)) {
+    const auto slot = FindOrInsertPipelineSlot(graphics_pipelines, S().graphics_key,
+                                               CompileMode() == 2, [&] {
         const auto pending = pending_builds.find(S().graphics_key);
         if (pending != pending_builds.end() && pending->second->async &&
             pending->second->done.wait_for(std::chrono::microseconds{0}) !=
@@ -6629,10 +6630,12 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
 #endif
             NoteSkippedDraw();
             NoteAsyncSkip(pending->second, true);
-            return nullptr;
+            return true;
         }
-    }
-    const auto [it, is_new] = graphics_pipelines.try_emplace(S().graphics_key);
+        return false;
+    });
+    if (!slot) return nullptr;
+    auto [it, is_new] = *slot;
     if (is_new) {
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(S().graphics_key);
         // An async draw retries an empty map slot until its existing build completes.
@@ -6776,7 +6779,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                     RegisterPipelineData(S().graphics_key, pipeline_hash, sdata);
                 }
                 retention_now = std::chrono::steady_clock::now();
-                pipeline_last_use[it->second.get()] = retention_now;
+                if (it->second) it->second->NoteCacheRetentionUse(retention_now);
                 return it->second.get();
             }
             if ((stored->async || (CompileMode() == 2 && AsyncPipelines())) &&
@@ -7011,7 +7014,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         }
     }
     if (is_new) retention_now = std::chrono::steady_clock::now();
-    pipeline_last_use[it->second.get()] = retention_now;
+    if (it->second) it->second->NoteCacheRetentionUse(retention_now);
     return it->second.get();
 }
 
@@ -7205,7 +7208,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
         }
     }
     if (is_new) retention_now = std::chrono::steady_clock::now();
-    pipeline_last_use[it->second.get()] = retention_now;
+    if (it->second) it->second->NoteCacheRetentionUse(retention_now);
     return it->second.get();
 }
 
@@ -8973,7 +8976,7 @@ void PipelineCache::AdoptPrewarmed(bool force) {
             continue;
         }
         it.value() = std::move(build->pipeline);
-        pipeline_last_use[it->second.get()] = now;
+        it->second->NoteCacheRetentionUse(now);
         prewarm_unclaimed.insert_or_assign(build->key, PrewarmUnclaimed{build->sdata, prewarm_adopted++});
         prewarm_settle_dirty = true;
         pending_builds.erase(pending);
@@ -11964,10 +11967,9 @@ void PipelineCache::TrimUnusedPipelines() {
                 if (!pipeline->CanRetire()) continue;
                 uses = PipelineUses::Count(std::hash<GraphicsPipelineKey>{}(key));
             }
-            const auto found = pipeline_last_use.find(pipeline.get());
-            if (found != pipeline_last_use.end()) {
-                const auto last_use = std::max(found->second, pipeline->LastRetentionUse());
-                if (last_use < cutoff) candidates.emplace_back(uses, last_use, key);
+            if (const auto last_use = pipeline->LastCacheRetentionUse();
+                last_use && *last_use < cutoff) {
+                candidates.emplace_back(uses, *last_use, key);
             }
         }
         std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
@@ -11977,7 +11979,6 @@ void PipelineCache::TrimUnusedPipelines() {
         for (const auto& [uses, used, key] : candidates) {
             if (retired.size() >= retire_batch) break;
             auto it = cache.find(key);
-            pipeline_last_use.erase(it->second.get());
             if constexpr (std::is_same_v<Key, GraphicsPipelineKey>) {
                 prewarm_unclaimed.erase(key); // FIX-GTS-468
                 NoteReleased(key);            // FIX-GTS-498
@@ -12145,7 +12146,6 @@ void PipelineCache::RetireUnclaimedPrewarm(std::vector<std::shared_ptr<const voi
             busy.push_back(key); // in use or still linking: looked at again next time
             continue;
         }
-        pipeline_last_use.erase(it->second.get());
         retired.emplace_back(std::move(it.value()));
         graphics_pipelines.erase(it);
         prewarm_unclaimed.erase(key);
