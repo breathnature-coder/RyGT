@@ -221,6 +221,8 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_NATIVE_PREPARE_FORCE|flag|Native recorder & sync|off|exactly 1 = on; only with SHADGT_NATIVE_PREPARE=1 (and the native renderer); GT7|Uses prepared draws (SHADGT_NATIVE_PREPARE=1) even with hull LDS emulation on; that lost the GPU device in tests (FIX-229).",
     "RYGTSW1|SHADGT_REGION_REFRESH_UPLOAD_BATCH|flag|Memory & VRAM|on|1 = on, 0 = off|Reserve bounded groups of region refresh upload pages in the same chunk (PERF-SGT-911).",
     "RYGTSW1|SHADGT_REGION_REFRESH_SPARSE_STAGE|flag|Memory & VRAM|on|1 = on, 0 = off|Write only needed CPU snapshot spans into mapped upload memory, not every whole page (PERF-SGT-911).",
+    "RYGTSW1|SHADGT_REGION_REFRESH_READ_BATCH|flag|Native recorder & sync|on|1 = on, 0 = off|Group contiguous guarded page reads, preserving both read passes and per-page fault retries (PERF-SGT-912).",
+    "RYGTSW1|SHADGT_REGION_REFRESH_BLOCK_COMPARE|flag|Native recorder & sync|off|1 = on, 0 = off|Experimental: skip unchanged 64-byte blocks during dirty snapshot comparison (PERF-SGT-912).",
     "RYGTSW1|SHADGT_REGION_REFRESH_IMPORT_BATCH|flag|Native recorder & sync|on|1 = on, 0 = off|Batch region import validation and retain leases only for imported GPU copy sources (PERF-SGT-910).",
     "RYGTSW1|SHADGT_REGION_REFRESH_COPY_BATCH|flag|Native recorder & sync|on|1 = on, 0 = off|Batch disjoint region refresh copies and synchronize GPU download overlays once (PERF-SGT-909).",
     "RYGTSW1|SHADGT_NATIVE_REFRESH_BATCH|flag|Native recorder & sync|on|0 = off (each page watched on its own)|Watches consecutive copied-in pages of a region again in one call instead of page by page (PERF-104).",

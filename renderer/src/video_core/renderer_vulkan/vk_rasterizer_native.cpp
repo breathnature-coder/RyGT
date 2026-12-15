@@ -46,6 +46,7 @@
 #include "ryty_gpu/native/page_download_ranges.h"
 #include "ryty_gpu/native/region_refresh_copy_batch.h"
 #include "ryty_gpu/native/region_refresh_upload.h"
+#include "ryty_gpu/native/region_refresh_read.h"
 #include "ryty_gpu/native/recent_gpu_writes.h"
 #include "ryty_gpu/native/safe_page_snapshot.h"
 #include "ryty_gpu/native/upload_cause.h"
@@ -8243,18 +8244,40 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     // recorder's CPU time in a race at Tokyo was in those calls, from dispatches alone. The
     // bytes compared and uploaded are the same as before.
     const auto cpu_copy = std::make_unique_for_overwrite<u8[]>(pages.size() * 4096);
-    for (size_t i = 0; i < pages.size(); ++i) {
-        if (refresh[i].remapped && !refresh[i].cpu_whole) continue;
-        const u64 bytes = std::min<u64>(4096, region.end - pages[i]);
-        if (!Core::RytyMemory::GuardedCopy(cpu_copy.get() + i * 4096,
-                reinterpret_cast<const void*>(pages[i]), bytes)) {
-            if (refresh[i].remapped) { // FIX-SGT-254: a remapped page nothing can read: zeros
-                std::memset(cpu_copy.get() + i * 4096, 0, bytes);
-                continue;
-            }
-            UNREACHABLE_MSG("native region refresh cannot safely read guest page");
-            return;
-        }
+    // PERF-SGT-912: batch consecutive ordinary page reads, but keep both
+    // guarded passes and the remap-specific zero/fault policy. Bound the
+    // bulk operation to 256 KiB and retry per page after any failed bulk read.
+    static const bool batch_reads = [] {
+        const char* env = std::getenv("SHADGT_REGION_REFRESH_READ_BATCH");
+        return !(env && env[0] == '0');
+    }();
+    const auto read_cpu_pages = [&](bool stage_upload) {
+        return Native::ReadRegionRefreshPages(std::span<const VAddr>{pages}, region.end,
+            batch_reads ? 64u : 1u,
+            [&](size_t i) { return !refresh[i].remapped || refresh[i].cpu_whole; },
+            [&](size_t i) { return refresh[i].remapped; },
+            [&](size_t i, VAddr from, u64 bytes) {
+                NATIVE_DIAGNOSTIC(++stats.region_refresh_guarded_calls);
+                return Core::RytyMemory::GuardedCopy(cpu_copy.get() + i * 4096,
+                    reinterpret_cast<const void*>(from), bytes);
+            },
+            [&](size_t i, u64 bytes) { std::memset(cpu_copy.get() + i * 4096, 0, bytes); },
+            [&](size_t i, u64 bytes) {
+                NATIVE_DIAGNOSTIC(++stats.region_refresh_guarded_pages);
+                if (stage_upload && !refresh[i].download_only) {
+                    NATIVE_DIAGNOSTIC(++stats.region_refresh_upload_pages);
+                    NATIVE_DIAGNOSTIC(stats.region_refresh_stage_full_bytes += bytes);
+                    if (!sparse_stage) {
+                        std::memcpy(refresh[i].mapped, cpu_copy.get() + i * 4096, bytes);
+                        NATIVE_DIAGNOSTIC(stats.region_refresh_stage_written_bytes += bytes);
+                    }
+                }
+            },
+            [&] { NATIVE_DIAGNOSTIC(++stats.region_refresh_guarded_retries); });
+    };
+    if (!read_cpu_pages(false)) {
+        UNREACHABLE_MSG("native region refresh cannot safely read guest page");
+        return;
     }
     const vk::Buffer dst{Handle<VkBuffer_T>(region.buffer->NativeHandle())};
     // The selected dirty pages are already sorted and unique. Detach their old snapshots
@@ -8302,26 +8325,9 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         WatchPages(pages[first], watched_end - pages[first]);
         first = last;
     }
-    for (size_t i = 0; i < pages.size(); ++i) {
-        if (refresh[i].remapped && !refresh[i].cpu_whole) continue;
-        const u64 bytes = std::min<u64>(4096, region.end - pages[i]);
-        if (!Core::RytyMemory::GuardedCopy(cpu_copy.get() + i * 4096,
-                reinterpret_cast<const void*>(pages[i]), bytes)) {
-            if (refresh[i].remapped) { // FIX-SGT-254: as above
-                std::memset(cpu_copy.get() + i * 4096, 0, bytes);
-            } else {
-                UNREACHABLE_MSG("native region refresh cannot safely read guest page");
-                return;
-            }
-        }
-        if (!refresh[i].download_only) {
-            NATIVE_DIAGNOSTIC(++stats.region_refresh_upload_pages);
-            NATIVE_DIAGNOSTIC(stats.region_refresh_stage_full_bytes += bytes);
-            if (!sparse_stage) {
-                std::memcpy(refresh[i].mapped, cpu_copy.get() + i * 4096, bytes); // PERF-GTS-390
-                NATIVE_DIAGNOSTIC(stats.region_refresh_stage_written_bytes += bytes);
-            }
-        }
+    if (!read_cpu_pages(true)) {
+        UNREACHABLE_MSG("native region refresh cannot safely read watched guest page");
+        return;
     }
     if (imported_batch) {
         for (auto& part : imported_batch->parts)
@@ -8449,43 +8455,16 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             copy_downloads();
             continue;
         }
-        // The runs of 16-byte pieces the CPU changed (gaps under 64 bytes joined).
-        constexpr u64 Piece = 16;
-        u64 run_begin = 0, run_end = 0, changed = 0;
-        bool in_run = false;
-        // PERF-GTS-390: a page that did not change is found with one compare; a whole piece is
-        // compared as two 64-bit words, not with a memcmp call. The runs found are the same.
-        const bool page_same = std::memcmp(now, before->data(), page_bytes) == 0;
-        const auto piece_same = [&](u64 at, u64 n) {
-            if (n != Piece) {
-                return std::memcmp(now + at, before->data() + at, n) == 0;
-            }
-            std::array<u64, 2> a, b;
-            std::memcpy(a.data(), now + at, Piece);
-            std::memcpy(b.data(), before->data() + at, Piece);
-            return ((a[0] ^ b[0]) | (a[1] ^ b[1])) == 0;
-        };
-        for (u64 at = 0; !page_same && at < page_bytes; at += Piece) {
-            const u64 n = std::min(Piece, page_bytes - at);
-            if (piece_same(at, n)) {
-                continue;
-            }
-            if (in_run && at - run_end < 64) {
-                run_end = at + n;
-                continue;
-            }
-            if (in_run) {
-                copy_snapshot(i, page + run_begin, run_end - run_begin);
-                changed += run_end - run_begin;
-            }
-            in_run = true;
-            run_begin = at;
-            run_end = at + n;
-        }
-        if (in_run) {
-            copy_snapshot(i, page + run_begin, run_end - run_begin);
-            changed += run_end - run_begin;
-        }
+        // PERF-SGT-912: preserve the exact 16-byte runs and gap joining.
+        // Clear 64-byte blocks can bypass four separate piece comparisons.
+        static const bool block_compare = [] {
+            const char* env = std::getenv("SHADGT_REGION_REFRESH_BLOCK_COMPARE");
+            return env && env[0] == '1';
+        }();
+        const auto emit_run = [&](u64 offset, u64 bytes) { copy_snapshot(i, page + offset, bytes); };
+        const u64 changed = block_compare
+            ? Native::VisitRegionRefreshChangedRuns<true>(now, before->data(), page_bytes, emit_run)
+            : Native::VisitRegionRefreshChangedRuns<false>(now, before->data(), page_bytes, emit_run);
         if (changed) (*region.cpu_pages)[page] = frame;
         copy_downloads();
         NATIVE_DIAGNOSTIC(++stats.region_partial_pages);
@@ -29387,6 +29366,13 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     stats.region_refresh_upload_pages = stats.region_refresh_upload_alloc_calls = 0;
     stats.region_refresh_upload_fallbacks = stats.region_refresh_stage_written_bytes = 0;
     stats.region_refresh_stage_full_bytes = 0;
+    if (stats.region_refresh_guarded_pages || stats.region_refresh_guarded_calls) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-912: {} guarded page reads in {} calls, {} bulk retries",
+                 stats.region_refresh_guarded_pages, stats.region_refresh_guarded_calls,
+                 stats.region_refresh_guarded_retries);
+    }
+    stats.region_refresh_guarded_pages = stats.region_refresh_guarded_calls = 0;
+    stats.region_refresh_guarded_retries = 0;
     stats.region_refresh_pages = stats.region_refresh_ns = 0;
     stats.guest_buffer_calls = stats.guest_buffer_ns = 0;
     stats.mirror_binds = stats.mirrors_made = stats.mirror_made_bytes = stats.mirrors_dropped = 0;
