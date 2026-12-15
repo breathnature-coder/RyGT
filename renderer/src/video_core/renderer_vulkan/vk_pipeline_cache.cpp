@@ -11,6 +11,7 @@
 #include "video_core/renderer_vulkan/compile_cpu_batch.h"
 #include "video_core/renderer_vulkan/compute_ahead.h"
 #include "video_core/renderer_vulkan/stale_pipeline_builds.h"
+#include "video_core/renderer_vulkan/prewarm_completion.h"
 #include "video_core/renderer_vulkan/stored_no_pixel.h"
 #include "video_core/renderer_vulkan/skipped_picture_read.h"
 #include "video_core/renderer_vulkan/read_ahead_budget.h"
@@ -1604,7 +1605,7 @@ private:
 
 // PERF-019: what a worker needs to build one graphics pipeline. The shader infos are copied
 // (with their user data) because the command thread keeps changing the cached ones.
-struct PipelineCache::PipelineBuild {
+struct PipelineCache::PipelineBuild : std::enable_shared_from_this<PipelineBuild> {
     GraphicsPipelineKey key{};
     std::array<Shader::Info, MaxShaderStages> info_copies{};
     std::array<std::vector<u32>, MaxShaderStages> user_data{};
@@ -1620,6 +1621,8 @@ struct PipelineCache::PipelineBuild {
     std::atomic<bool> urgent{};
     // PERF-038: a stored pipeline built in the background (no runtime shader state needed).
     bool preloading{};
+    // PERF-SGT-915: exact persistent record name, only when the ledger is enabled.
+    std::string prewarm_name;
     // FEAT-GTS-470: a precompile build of only the stage libraries (PrecompileLibrariesOnly).
     bool libraries_only{};
     // FIX-SGT-086: built for a draw of the game (on demand or read ahead from the command stream,
@@ -4469,6 +4472,7 @@ void PipelineCache::FinishBuild(PipelineBuild& build) {
       SCOPE_EXIT { g_pipeline_build_urgent = false; };
       g_pipeline_libraries_only = build.libraries_only; // FEAT-GTS-470
       SCOPE_EXIT { g_pipeline_libraries_only = false; };
+      bool succeeded = false;
       try {
         build.pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, build.key, *pipeline_cache, build.infos,
@@ -4489,11 +4493,17 @@ void PipelineCache::FinishBuild(PipelineBuild& build) {
             }
         }
         build.promise.set_value();
+        succeeded = true;
       } catch (...) {
         // Publish failures as well as success: no stranded waiter or exception escaping a
         // worker thread. The command thread observes the exception through done.get().
         build.promise.set_exception(std::current_exception());
       }
+      // Only the thread that claimed the build reaches here, after publishing its future.
+      const auto outcome = !succeeded ? PrewarmOutcome::Failed
+                         : build.libraries_only ? PrewarmOutcome::LibrariesOnly
+                                                : PrewarmOutcome::Full;
+      CompletePrewarmBuild(build, outcome);
     }
 }
 
@@ -5732,10 +5742,33 @@ void PipelineCache::ReportRaceMissing(std::chrono::steady_clock::time_point now)
 #endif
 }
 
+// PERF-SGT-915: the winning build or cancellation, not a queue callback, accounts
+// for completion. A worker that finds a draw already building the pipeline does nothing.
+void PipelineCache::CompletePrewarmBuild(PipelineBuild& build, PrewarmOutcome outcome) {
+    if (!build.preloading) return;
+    PublishPrewarmCompletion(outcome, !build.prewarm_name.empty(), [&] {
+        std::scoped_lock lk{precompiled_mutex};
+        precompiled.insert(build.prewarm_name);
+    }, [&] {
+        std::scoped_lock lk{prewarm_finished_mutex};
+        prewarm_finished.push_back(build.weak_from_this());
+        prewarm_finished_any.store(true, std::memory_order_release);
+    }, [&] {
+#ifndef NDEBUG
+        if (outcome == PrewarmOutcome::Full || outcome == PrewarmOutcome::LibrariesOnly) {
+            ++prewarm_built;
+        }
+#endif
+        ++g_precompile_done;
+    });
+}
+
 bool PipelineCache::CancelBuild(PipelineBuild& build) {
-    // A worker may already have taken the job and wait in FinishBuild for whoever claimed the
-    // build; release it, the build stays empty.
-    return CanCancelRequiredBuild(build.required_waiters) && CancelUnstartedPipeline(build);
+    if (!CanCancelRequiredBuild(build.required_waiters) || !CancelUnstartedPipeline(build)) {
+        return false;
+    }
+    CompletePrewarmBuild(build, PrewarmOutcome::Cancelled);
+    return true;
 }
 
 void PipelineCache::QueueBackgroundBuild(const std::shared_ptr<PipelineBuild>& build) {
@@ -5743,22 +5776,7 @@ void PipelineCache::QueueBackgroundBuild(const std::shared_ptr<PipelineBuild>& b
         build_workers = std::make_unique<PipelineBuildWorkers>();
     }
     build_workers->PushBackground([this, build] {
-        if (!build->started.load()) {
-            FinishBuild(*build);
-#ifndef NDEBUG
-            ++prewarm_built;
-#endif
-        }
-        if (build->preloading) { // FIX-GTS-468: AdoptPrewarmed takes it from pending_builds
-            try {
-                std::scoped_lock lk{prewarm_finished_mutex};
-                prewarm_finished.push_back(build);
-                prewarm_finished_any.store(true, std::memory_order_release);
-            } catch (const std::bad_alloc&) {
-                // Not adopted: it stays in pending_builds as before this fix.
-            }
-        }
-        ++g_precompile_done; // PERF-098
+        FinishBuild(*build); // idempotent: only the winning claim publishes completion
     }, QueueTessellatedHeavy(*build));
 }
 
@@ -7918,6 +7936,7 @@ void PipelineCache::ListStoredPermutations(u64 pgm_hash, Program& program) {
 
 // PERF-038: one stored pipeline, read and parsed by the reader thread.
 struct PipelineCache::PrewarmRecord {
+    std::string store_name;
     GraphicsPipelineKey key{};
     GraphicsPipeline::SerializationSupport sdata{};
     std::array<u64, MaxShaderStages> pgm{};
@@ -8389,7 +8408,8 @@ void PipelineCache::ExportPipelineRecipes(std::stop_token stop) {
 // SHADGT_PRECOMPILE_ONCE=0: every start builds everything, as before; 1: on AMD too (off there by
 // default: unmeasured, and its driver cache did not serve every library from whole binaries,
 // PERF-SGT-147).
-static constexpr std::string_view PrecompiledMagic = "RYGTPRECOMPILED1";
+// Version 1 recorded reads rather than verified builds; never trust its completion names.
+static constexpr std::string_view PrecompiledMagic = "RYGTPRECOMPILED2";
 static u64 PrecompileKeep();
 
 static bool PrecompileOnceOn(u32 vendor_id) {
@@ -8777,10 +8797,9 @@ void PipelineCache::PrewarmRead(std::stop_token stop) {
         ++prewarm_read;
 #endif
         if (!record) { ++skipped; ++g_precompile_done; return; }
-        if (precompiled_on) { // FIX-SGT-255: queued for its build
-            std::scoped_lock plk{precompiled_mutex};
-            precompiled.insert(keys[index].first);
-        }
+        // Do not persist a read/queued name as compiled: installation can reject it,
+        // cancellation can win, or the driver build can fail.
+        if (precompiled_on) record->store_name = keys[index].first;
         std::unique_lock lk{prewarm_mutex};
         prewarm_cv.wait(lk, stop, [this] { return prewarm_records.size() < 32; });
         if (stop.stop_requested()) return;
@@ -8903,15 +8922,16 @@ bool PipelineCache::PrecompileLibrariesOnly() const {
     return libraries && forced == 1;
 }
 
-void PipelineCache::AdoptPrewarmed() {
+void PipelineCache::AdoptPrewarmed(bool force) {
     if (!prewarm_finished_any.load(std::memory_order_acquire)) {
         return;
     }
-    std::vector<std::weak_ptr<PipelineBuild>> finished;
+    std::deque<std::weak_ptr<PipelineBuild>> finished;
     {
         std::scoped_lock lk{prewarm_finished_mutex};
-        finished.swap(prewarm_finished);
-        prewarm_finished_any.store(false, std::memory_order_relaxed);
+        // Splash may drain everything; gameplay bounds the lookup-lock work per call.
+        TakePrewarmBatch(prewarm_finished, finished, force ? 0 : PrewarmAdoptionBudget);
+        prewarm_finished_any.store(!prewarm_finished.empty(), std::memory_order_relaxed);
     }
     const auto now = std::chrono::steady_clock::now();
     size_t adopted = 0;
@@ -8926,7 +8946,7 @@ void PipelineCache::AdoptPrewarmed() {
             continue; // taken, cancelled or replaced by a draw's own build
         }
         if (build->done.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
-            continue; // a draw claimed it unstarted and builds it itself
+            continue; // defensive: completion is now notified only after the future is ready
         }
         try {
             build->done.get();
@@ -8980,7 +9000,7 @@ void PipelineCache::InstallPrewarmed(bool force) {
     if (!prewarm_enabled) {
         return;
     }
-    AdoptPrewarmed(); // FIX-GTS-468
+    AdoptPrewarmed(force); // FIX-GTS-468
     using namespace std::chrono_literals;
     const auto start = std::chrono::steady_clock::now();
     ReportPrewarm(start);
@@ -9040,6 +9060,10 @@ void PipelineCache::InstallPrewarmed(bool force) {
 }
 
 bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
+    // A draw or another queued record already owns this key: avoid metadata work.
+    if (graphics_pipelines.contains(record.key) || pending_builds.contains(record.key)) {
+        return false;
+    }
     for (auto& listing : record.listings) {
         auto [it, is_new] = program_cache.try_emplace(listing->pgm_hash);
         if (is_new) {
@@ -9049,9 +9073,6 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
             // rather than mutating bytes still shared with reader threads.
             ApplyStoredListing(StoredListing{*listing}, *it.value());
         }
-    }
-    if (graphics_pipelines.contains(record.key) || pending_builds.contains(record.key)) {
-        return false;
     }
     const bool tess_emulated = record.key.prim_type == AmdGpu::PrimitiveType::RectList ||
                                record.key.prim_type == AmdGpu::PrimitiveType::QuadList;
@@ -9122,6 +9143,7 @@ bool PipelineCache::InstallPrewarmRecord(PrewarmRecord& record) {
     S().graphics_key = record.key;
     auto build = MakePipelineBuild();
     build->preloading = true;
+    build->prewarm_name = std::move(record.store_name);
     // FEAT-GTS-470: past the pipelines the precompile keeps, only the stage libraries (AMD).
     build->libraries_only = PrecompileLibrariesOnly() && ++prewarm_installed > PrecompileKeep();
     build->sdata = record.sdata;

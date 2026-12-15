@@ -3,6 +3,7 @@
 
 #pragma once
 #include "video_core/renderer_vulkan/shader_fix_scan_cache.h"
+#include "video_core/renderer_vulkan/prewarm_completion.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -357,7 +358,8 @@ private:
     /// thread queued. During a draw (`restore`), its key is computed again afterwards.
     void BuildQueuedStates(const DrawIndirectParams params, bool restore);
     /// PERF-038: claims a build nobody started, so it is never built; false if one started.
-    static bool CancelBuild(PipelineBuild& build);
+    bool CancelBuild(PipelineBuild& build);
+    void CompletePrewarmBuild(PipelineBuild& build, PrewarmOutcome outcome);
     /// FIX-110: in the menus draws wait for new pipelines instead of being skipped.
     static bool MenusWait();
     /// FIX-114: how long a draw may wait for its building pipeline before it is skipped.
@@ -728,7 +730,7 @@ private:
     std::atomic<u64> prewarm_total{};
     std::atomic<bool> prewarm_reader_done{};
     /// FIX-SGT-255: stored pipeline names (g_<hash>) a finished precompile built, from the
-    /// record file and this start's reader; written once this start's precompile is done.
+    /// record file and this start's successful full builds; written after precompile completion.
     std::mutex precompiled_mutex;
     std::unordered_set<std::string> precompiled;
     bool precompiled_on{};       // the record is used and written this start
@@ -738,7 +740,7 @@ private:
     /// them from pending_builds into graphics_pipelines (AdoptPrewarmed), where the retention
     /// trim can release the ones no draw uses; left in pending_builds they were never released.
     std::mutex prewarm_finished_mutex;
-    std::vector<std::weak_ptr<PipelineBuild>> prewarm_finished;
+    std::deque<std::weak_ptr<PipelineBuild>> prewarm_finished;
     std::atomic<bool> prewarm_finished_any{};
     /// FIX-GTS-468: adopted stored pipelines no draw has used yet. The first draw that uses
     /// one stores its key again, as a draw taking it from pending_builds did (PERF-038).
@@ -761,7 +763,7 @@ private:
     bool prewarm_settle_dirty{};
     std::vector<GraphicsPipelineKey> prewarm_settle_queue;
     u64 prewarm_settled{};
-    void AdoptPrewarmed();
+    void AdoptPrewarmed(bool force);
     void RetireUnclaimedPrewarm(std::vector<std::shared_ptr<const void>>& retired);
     /// FIX-GTS-468: the shader modules the precompile made (program hash, permutation). Once its
     /// unused pipelines are retired, the modules no live pipeline uses go back to being stored
