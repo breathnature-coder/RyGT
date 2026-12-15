@@ -1,0 +1,73 @@
+# DIAG-RT-924: profile the tested phase-21 renderer, without modifying its source.
+name: PS4 Pro phase 21 profiling build
+on:
+  push:
+    branches: [perf/ps4pro-native-60fps-profile-ci]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ps4pro-profile-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  diagnostics-renderer:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      RENDERER_SHA: 9dd53613e4475b4876b9f0f4658aac167ee6e2e5
+      RYGT_CODESIGN: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 9dd53613e4475b4876b9f0f4658aac167ee6e2e5
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build phase-21 renderer with optimized diagnostics
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((& git rev-parse HEAD) -cne $env:RENDERER_SHA) { throw 'Source mismatch' }
+          git config core.longpaths true
+          . ./ci/setup-hosted-windows.ps1
+          & ./ci/build-windows.ps1 -Target Renderer -Flavor Diagnostics
+          $out = 'artifacts/renderer-diagnostics'
+          $renderer = "$out/libSceVideoOut.prx"
+          if (!(Test-Path $renderer -PathType Leaf)) { throw 'Renderer not built' }
+          if ((Get-Content -Raw "$out/RYGT-COMMIT.txt").Trim() -cne $env:RENDERER_SHA) {
+              throw 'Renderer commit mismatch'
+          }
+          $profile = Get-Content -Raw "$out/BUILD-PROFILE.json" | ConvertFrom-Json
+          if ($profile.flavor -cne 'Diagnostics' -or $profile.commit -cne $env:RENDERER_SHA -or
+              !$profile.optimized -or !$profile.full_symbols) { throw 'Not an optimized Diagnostics renderer' }
+          New-Item -ItemType Directory -Force artifacts/ps4pro-profile | Out-Null
+          Copy-Item $renderer artifacts/ps4pro-profile/libSceVideoOut.prx
+          Copy-Item "$out/BUILD-PROFILE.json" artifacts/ps4pro-profile/BUILD-PROFILE.json
+          $hash = (Get-FileHash $renderer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  libSceVideoOut.prx" | Set-Content artifacts/ps4pro-profile/SHA256SUMS.txt
+          @{
+              repository = $env:GITHUB_REPOSITORY
+              commit = $env:RENDERER_SHA
+              workflow_commit = $env:GITHUB_SHA
+              base_release = 'rygt-2026-12-03'
+              flavor = 'Diagnostics'
+              sha256 = $hash
+          } | ConvertTo-Json | Set-Content artifacts/ps4pro-profile/BUILD-INFO.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ps4pro-profile-renderer-9dd53613e4475b4876b9f0f4658aac167ee6e2e5
+          path: source/artifacts/ps4pro-profile/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ps4pro-profile-symbols-9dd53613e4475b4876b9f0f4658aac167ee6e2e5
+          path: |
+            source/artifacts/renderer-diagnostics/libSceVideoOut.pdb
+            source/artifacts/renderer-diagnostics/SYMBOLS.json
+            source/artifacts/renderer-diagnostics/frame-capture-layouts.json
+          if-no-files-found: error
+          retention-days: 7
