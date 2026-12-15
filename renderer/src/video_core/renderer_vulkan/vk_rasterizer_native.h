@@ -2224,6 +2224,11 @@ private:
         u64 rewrite_partial = 0; ///< NAT-124
         u64 pass_barriers = 0, passes_unblocked = 0; ///< NAT-140
         u64 region_refresh_pages = 0, region_refresh_ns = 0; ///< NAT-145
+#ifndef NDEBUG
+        // PERF-SGT-909: logical copy spans, emitted commands and overlay dependencies.
+        u64 region_refresh_copy_spans = 0, region_refresh_copy_calls = 0;
+        u64 region_refresh_overlay_pages = 0, region_refresh_overlay_barriers = 0;
+#endif
         u64 region_partial_pages = 0, region_partial_bytes = 0; ///< FIX-173
         u64 region_whole_pages = 0, region_writebacks = 0;       ///< FIX-194
         u64 region_writeback_bytes = 0, region_pages_forgotten = 0;

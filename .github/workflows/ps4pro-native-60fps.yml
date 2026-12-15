@@ -2,7 +2,7 @@
 name: PS4 Pro renderer validation
 on:
   push:
-    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci, perf/ps4pro-native-60fps-phase6-ci]
+    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci, perf/ps4pro-native-60fps-phase6-ci, perf/ps4pro-native-60fps-phase7-ci]
   workflow_dispatch:
 permissions:
   contents: read
@@ -58,6 +58,14 @@ jobs:
               -pthread -I renderer -I renderer/src renderer/ryty_gpu/tests/mirror_growth_copy_test.cpp \
               -o /tmp/mirror_growth_copy_san
           /tmp/mirror_growth_copy_san
+          # PERF-SGT-909: verify transfer batching and byte-exact overlay precedence.
+          g++ -O3 -std=c++20 -Wall -Wextra -Werror -I renderer \
+              renderer/ryty_gpu/tests/region_refresh_copy_batch_test.cpp -o /tmp/region_refresh_copy_batch_test
+          /tmp/region_refresh_copy_batch_test
+          g++ -O1 -g -std=c++20 -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -I renderer renderer/ryty_gpu/tests/region_refresh_copy_batch_test.cpp \
+              -o /tmp/region_refresh_copy_batch_san
+          /tmp/region_refresh_copy_batch_san
   windows-renderer:
     needs: host-test
     runs-on: windows-2022

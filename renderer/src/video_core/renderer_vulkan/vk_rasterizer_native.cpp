@@ -44,6 +44,7 @@
 #include "ryty_gpu/native/mapping_refresh.h"
 #include "ryty_gpu/native/writeback_plan.h"
 #include "ryty_gpu/native/page_download_ranges.h"
+#include "ryty_gpu/native/region_refresh_copy_batch.h"
 #include "ryty_gpu/native/recent_gpu_writes.h"
 #include "ryty_gpu/native/safe_page_snapshot.h"
 #include "ryty_gpu/native/upload_cause.h"
@@ -8039,6 +8040,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         u8* mapped{};
         bool remapped{};
         bool download_only{};
+        bool overlay_queued{};
         bool cpu_whole{}; // FIX-SGT-254: no imports; the page comes whole from the CPU copy
     };
     static const bool reuse_full_download = [] {
@@ -8209,16 +8211,48 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             for (auto& part : group) s.imported_view_leases.push_back(part.lease);
     }
     GlobalBarrier();
-    // One protection operation per contiguous run, instead of one per dirty page. All pages
-    // are watched before comparing guest bytes, so writes racing with the comparison still
-    // fault and remain pending for the next use.
+    // PERF-SGT-909: copies into different selected pages are disjoint, and
+    // the region owns distinct device memory (not an imported guest alias).
+    // Batch base copies, then put the GPU download overlays after a single
+    // transfer dependency. Preserve the same addresses and overlay precedence.
+    // The old per-page recording path is available for a direct A/B rollback.
+    static const bool batch_refresh_copies = [] {
+        const char* env = std::getenv("SHADGT_REGION_REFRESH_COPY_BATCH");
+        return !(env && env[0] == '0');
+    }();
+    Native::RegionRefreshCopyBatch<vk::Buffer, vk::BufferCopy> copy_batch;
+    const auto emit_batch = [&](vk::Buffer src, std::span<const vk::BufferCopy> copies) {
+        s.cmd.copyBuffer(src, dst,
+            vk::ArrayProxy<const vk::BufferCopy>{static_cast<u32>(copies.size()), copies.data()});
+        NATIVE_DIAGNOSTIC(++stats.region_refresh_copy_calls);
+    };
+    const auto emit_copy = [&](vk::Buffer src, vk::BufferCopy copy) {
+        NATIVE_DIAGNOSTIC(++stats.region_refresh_copy_spans);
+        if (batch_refresh_copies) copy_batch.Add(src, copy, emit_batch);
+        else {
+            s.cmd.copyBuffer(src, dst, copy);
+            NATIVE_DIAGNOSTIC(++stats.region_refresh_copy_calls);
+        }
+    };
+    const auto overlay_barrier = [&] {
+        const vk::MemoryBarrier2 after_cpu_copy{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite};
+        s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &after_cpu_copy});
+        NATIVE_DIAGNOSTIC(++stats.region_refresh_overlay_barriers);
+    };
     const auto copy_imported = [&](VAddr from, const auto& parts) {
         for (const auto& part : parts)
-            s.cmd.copyBuffer(part.buffer, dst,
-                vk::BufferCopy{.srcOffset = part.view_offset,
-                               .dstOffset = from - region.begin + part.range_offset,
-                               .size = part.size});
+            emit_copy(part.buffer, vk::BufferCopy{.srcOffset = part.view_offset,
+                .dstOffset = from - region.begin + part.range_offset, .size = part.size});
     };
+    const auto emit_downloads = [&](size_t i) {
+        for (size_t n = 0; n < downloads[i].size(); ++n)
+            copy_imported(downloads[i][n].first, refresh[i].download_parts[n]);
+    };
+    bool has_overlays = false;
     const auto copy_snapshot = [&](size_t index, VAddr from, u64 bytes) {
         if (refresh[index].download_only) {
             return;
@@ -8227,10 +8261,9 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         // copy executes. Upload exactly the bytes compared below from storage
         // retained by this stream until GPU completion, not from the live pages.
         const u64 offset = from - pages[index];
-        s.cmd.copyBuffer(refresh[index].upload, dst,
-                         vk::BufferCopy{.srcOffset = refresh[index].upload_offset + offset,
-                                        .dstOffset = from - region.begin,
-                                        .size = bytes});
+        emit_copy(refresh[index].upload,
+                  vk::BufferCopy{.srcOffset = refresh[index].upload_offset + offset,
+                                 .dstOffset = from - region.begin, .size = bytes});
     };
     for (size_t i = 0; i < pages.size(); ++i) {
         const VAddr page = pages[i];
@@ -8255,14 +8288,14 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             (*region.cpu_pages)[page] = frame;
         const auto copy_downloads = [&] {
             if (downloads[i].empty() || refresh[i].cpu_whole) return; // FIX-SGT-254: none planned
-            const vk::MemoryBarrier2 after_cpu_copy{
-                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite};
-            s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &after_cpu_copy});
-            for (size_t n = 0; n < downloads[i].size(); ++n)
-                copy_imported(downloads[i][n].first, refresh[i].download_parts[n]);
+            NATIVE_DIAGNOSTIC(++stats.region_refresh_overlay_pages);
+            if (batch_refresh_copies) {
+                refresh[i].overlay_queued = true;
+                has_overlays = true;
+            } else {
+                overlay_barrier();
+                emit_downloads(i);
+            }
         };
         if (refresh[i].remapped && refresh[i].cpu_whole) { copy_snapshot(i, page, page_bytes); continue; }
         if (refresh[i].remapped) { copy_imported(page, refresh[i].whole); copy_downloads(); continue; }
@@ -8315,6 +8348,17 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         copy_downloads();
         NATIVE_DIAGNOSTIC(++stats.region_partial_pages);
         NATIVE_DIAGNOSTIC(stats.region_partial_bytes += changed);
+    }
+    if (batch_refresh_copies) {
+        copy_batch.FinishBase(has_overlays, emit_batch, overlay_barrier);
+        if (has_overlays) {
+            // Sort/unique above guarantees distinct pages; downloaded_ranges
+            // is a union of disjoint spans within each of those pages.
+            for (size_t i = 0; i < pages.size(); ++i) {
+                if (refresh[i].overlay_queued) emit_downloads(i);
+            }
+            copy_batch.Flush(emit_batch);
+        }
     }
     {
         std::scoped_lock lock{region_dirty_mutex};
@@ -29178,6 +29222,13 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     }
 #endif
     stats.pass_barriers = stats.passes_unblocked = 0;
+    if (stats.region_refresh_copy_spans || stats.region_refresh_overlay_pages) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-909: region refresh {} copy spans in {} commands; {} overlay pages, {} transfer barriers",
+                 stats.region_refresh_copy_spans, stats.region_refresh_copy_calls,
+                 stats.region_refresh_overlay_pages, stats.region_refresh_overlay_barriers);
+    }
+    stats.region_refresh_copy_spans = stats.region_refresh_copy_calls = 0;
+    stats.region_refresh_overlay_pages = stats.region_refresh_overlay_barriers = 0;
     stats.region_refresh_pages = stats.region_refresh_ns = 0;
     stats.guest_buffer_calls = stats.guest_buffer_ns = 0;
     stats.mirror_binds = stats.mirrors_made = stats.mirror_made_bytes = stats.mirrors_dropped = 0;
