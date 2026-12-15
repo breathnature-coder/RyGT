@@ -8035,6 +8035,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         std::vector<VideoCore::DirectMemory::LeasedPart> whole;
         std::vector<std::pair<VAddr, VAddr>> downloads;
         std::vector<std::vector<VideoCore::DirectMemory::LeasedPart>> download_parts;
+        size_t whole_request{}, download_first_request{}; // PERF-SGT-910
         vk::Buffer upload{};
         u64 upload_offset{};
         u8* mapped{};
@@ -8061,7 +8062,37 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     // import: every page comes from the CPU's copy of guest memory, a remapped one whole. No
     // shader wrote guest memory in place then, so the CPU copy holds what the import would.
     const bool no_imports = direct->ImportsRefused();
+    // PERF-SGT-910: an ordinary CPU snapshot never reads the whole imported
+    // page on the GPU. Validate that page, but retain only remap/overlay views.
+    static const bool batch_imports = [] {
+        const char* env = std::getenv("SHADGT_REGION_REFRESH_IMPORT_BATCH");
+        return !(env && env[0] == '0');
+    }();
+    using ImportBatch = VideoCore::ImportedPartBatch<VideoCore::DirectMemory::LeasedPart>;
+    std::optional<ImportBatch> imported_batch;
+    std::vector<VideoCore::ImportedPartRequest> import_requests;
+    if (batch_imports && !no_imports) import_requests.reserve(pages.size());
     size_t lease_count = 0;
+    const auto legacy_preflight = [&](size_t i) {
+        const auto page = pages[i];
+        const u64 page_bytes = std::min<u64>(4096, region.end - page);
+        auto& plan = refresh[i];
+        if (plan.cpu_whole) return true;
+        if (!plan.download_only) {
+            auto whole = direct->PlanLeasedParts(page, page_bytes, 4, 4);
+            if (!whole) return false;
+            plan.whole = std::move(*whole);
+            lease_count += plan.whole.size();
+        }
+        for (const auto [from, to] : plan.downloads) {
+            if (!direct->EnsureImported(from, to - from)) return false;
+            auto parts = direct->PlanLeasedParts(from, to - from, 4, 4);
+            if (!parts) return false;
+            lease_count += parts->size();
+            plan.download_parts.push_back(std::move(*parts));
+        }
+        return true;
+    };
     for (size_t i = 0; i < pages.size(); ++i) {
         const VAddr page = pages[i];
         if (page < region.begin || page >= region.end) {
@@ -8082,29 +8113,49 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         plan.download_only = reuse_full_download && !plan.remapped && plan.downloads.size() == 1 &&
                              plan.downloads.front().first == page &&
                              plan.downloads.front().second == page + page_bytes;
-        if (!plan.download_only) {
-            auto whole = direct->PlanLeasedParts(page, page_bytes, 4, 4);
-            if (!whole) {
-                UNREACHABLE_MSG("native region refresh page preflight failed");
-                return;
-            }
-            plan.whole = std::move(*whole);
-            lease_count += plan.whole.size();
-        }
-        for (const auto [from, to] : refresh[i].downloads) {
+        for (const auto [from, to] : plan.downloads) {
             if (from < page || to > page + page_bytes || from >= to ||
-                (from - region.begin) % 4 || (to - from) % 4 ||
-                !direct->EnsureImported(from, to - from)) {
+                (from - region.begin) % 4 || (to - from) % 4) {
                 UNREACHABLE_MSG("native image download range cannot be copied safely");
                 return;
             }
-            auto parts = direct->PlanLeasedParts(from, to - from, 4, 4);
-            if (!parts) {
-                UNREACHABLE_MSG("native image download preflight failed");
-                return;
+        }
+        if (batch_imports) {
+            if (!plan.download_only) {
+                plan.whole_request = import_requests.size();
+                import_requests.push_back({page, page_bytes, plan.remapped});
             }
-            lease_count += parts->size();
-            refresh[i].download_parts.push_back(std::move(*parts));
+            plan.download_first_request = import_requests.size();
+            // The whole page was already ensured above. The locked batch
+            // rechecks exact coverage/alignment for every subrange.
+            for (const auto [from, to] : plan.downloads)
+                import_requests.push_back({from, to - from, true});
+        } else if (!legacy_preflight(i)) {
+            UNREACHABLE_MSG("native region refresh import preflight failed");
+            return;
+        }
+    }
+    if (batch_imports && !import_requests.empty()) {
+        imported_batch = direct->PlanLeasedPartsBatch(import_requests, 4, 4);
+        if (imported_batch) {
+            lease_count = imported_batch->parts.size();
+            NATIVE_DIAGNOSTIC(stats.region_refresh_import_requests += import_requests.size());
+            NATIVE_DIAGNOSTIC(stats.region_refresh_import_validate_only += std::count_if(
+                import_requests.begin(), import_requests.end(), [](const auto& r) { return !r.retain; }));
+            NATIVE_DIAGNOSTIC(stats.region_refresh_import_parts += lease_count);
+        } else {
+            // A mapping may have changed while collecting requests. Discard
+            // all batch leases and retry with the original per-page path,
+            // before touching dirty state or recording any refresh copy.
+            NATIVE_DIAGNOSTIC(++stats.region_refresh_import_fallbacks);
+            for (size_t i = 0; i < pages.size(); ++i) {
+                if (refresh[i].cpu_whole) continue;
+                if (!direct->EnsureImported(pages[i], std::min<u64>(4096, region.end - pages[i])) ||
+                    !legacy_preflight(i)) {
+                    UNREACHABLE_MSG("native region refresh import retry failed");
+                    return;
+                }
+            }
         }
     }
     Stream& s = Begin();
@@ -8205,10 +8256,15 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         if (!refresh[i].download_only)
             std::memcpy(refresh[i].mapped, cpu_copy.get() + i * 4096, bytes); // PERF-GTS-390
     }
-    for (auto& page : refresh) {
-        for (auto& part : page.whole) s.imported_view_leases.push_back(part.lease);
-        for (auto& group : page.download_parts)
-            for (auto& part : group) s.imported_view_leases.push_back(part.lease);
+    if (imported_batch) {
+        for (auto& part : imported_batch->parts)
+            s.imported_view_leases.push_back(std::move(part.lease));
+    } else {
+        for (auto& page : refresh) {
+            for (auto& part : page.whole) s.imported_view_leases.push_back(part.lease);
+            for (auto& group : page.download_parts)
+                for (auto& part : group) s.imported_view_leases.push_back(part.lease);
+        }
     }
     GlobalBarrier();
     // PERF-SGT-909: copies into different selected pages are disjoint, and
@@ -8249,8 +8305,12 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                 .dstOffset = from - region.begin + part.range_offset, .size = part.size});
     };
     const auto emit_downloads = [&](size_t i) {
-        for (size_t n = 0; n < downloads[i].size(); ++n)
-            copy_imported(downloads[i][n].first, refresh[i].download_parts[n]);
+        for (size_t n = 0; n < downloads[i].size(); ++n) {
+            if (imported_batch)
+                copy_imported(downloads[i][n].first, imported_batch->Get(refresh[i].download_first_request + n));
+            else
+                copy_imported(downloads[i][n].first, refresh[i].download_parts[n]);
+        }
     };
     bool has_overlays = false;
     const auto copy_snapshot = [&](size_t index, VAddr from, u64 bytes) {
@@ -8298,7 +8358,12 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             }
         };
         if (refresh[i].remapped && refresh[i].cpu_whole) { copy_snapshot(i, page, page_bytes); continue; }
-        if (refresh[i].remapped) { copy_imported(page, refresh[i].whole); copy_downloads(); continue; }
+        if (refresh[i].remapped) {
+            if (imported_batch) copy_imported(page, imported_batch->Get(refresh[i].whole_request));
+            else copy_imported(page, refresh[i].whole);
+            copy_downloads();
+            continue;
+        }
         if (opened_ahead[i] && !was_recent && !before) { copy_downloads(); continue; }
         const u8* now = cpu_copy.get() + i * 4096; // PERF-GTS-390: not the upload memory
         if (force_whole || !before || (NativeRegionWritebackEnabled() && !opened_ahead[i] &&
@@ -29229,6 +29294,13 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     }
     stats.region_refresh_copy_spans = stats.region_refresh_copy_calls = 0;
     stats.region_refresh_overlay_pages = stats.region_refresh_overlay_barriers = 0;
+    if (stats.region_refresh_import_requests || stats.region_refresh_import_fallbacks) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-910: region import {} requests, {} validation-only, {} leased parts, {} batch retries",
+                 stats.region_refresh_import_requests, stats.region_refresh_import_validate_only,
+                 stats.region_refresh_import_parts, stats.region_refresh_import_fallbacks);
+    }
+    stats.region_refresh_import_requests = stats.region_refresh_import_validate_only = 0;
+    stats.region_refresh_import_parts = stats.region_refresh_import_fallbacks = 0;
     stats.region_refresh_pages = stats.region_refresh_ns = 0;
     stats.guest_buffer_calls = stats.guest_buffer_ns = 0;
     stats.mirror_binds = stats.mirrors_made = stats.mirror_made_bytes = stats.mirrors_dropped = 0;

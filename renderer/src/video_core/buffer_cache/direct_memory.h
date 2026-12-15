@@ -15,6 +15,7 @@
 
 #include "common/types.h"
 #include "video_core/buffer_cache/imported_page_coverage.h"
+#include "video_core/buffer_cache/imported_part_plan.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
 namespace Vulkan {
@@ -98,6 +99,11 @@ public:
     // the VkBuffer, VkDeviceMemory and alias alive even after the view is unmapped.
     std::optional<std::vector<LeasedPart>> PlanLeasedParts(VAddr address, u64 size,
                                                            u64 alignment, u64 size_alignment) const;
+    // PERF-SGT-910: shared coverage preflight, with leases only for actual imported copies.
+    // The lock is released between bounded chunks; each retained part owns its view.
+    static constexpr size_t MaxPartRequestsPerLock = 256;
+    std::optional<ImportedPartBatch<LeasedPart>> PlanLeasedPartsBatch(
+        std::span<const ImportedPartRequest> requests, u64 alignment, u64 size_alignment) const;
     // Transfer stream leases only after its actual submission tick is known.
     bool RetireLeasesAfterSplice(std::vector<std::shared_ptr<void>>& leases, u64 tick);
     void HoldNativeReleases();

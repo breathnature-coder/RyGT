@@ -916,6 +916,26 @@ std::optional<std::vector<DirectMemory::LeasedPart>> DirectMemory::PlanLeasedPar
         });
 }
 
+std::optional<ImportedPartBatch<DirectMemory::LeasedPart>> DirectMemory::PlanLeasedPartsBatch(
+    std::span<const ImportedPartRequest> requests, u64 alignment, u64 size_alignment) const {
+    // PERF-SGT-910: bounded lock ownership, amortized tree walks, flat retained parts.
+    ImportedPartBatch<LeasedPart> batch;
+    batch.slices.reserve(requests.size());
+    for (size_t offset = 0; offset < requests.size();) {
+        const size_t count = std::min(MaxPartRequestsPerLock, requests.size() - offset);
+        {
+            std::scoped_lock lock{mutex};
+            if (!AppendImportedPartBatch(views, requests.subspan(offset, count), alignment,
+                    size_alignment, batch, [](const View& view, u64 view_offset, u64 range_offset, u64 bytes) {
+                        return LeasedPart{view.wrapper->Handle(), view_offset, range_offset, bytes,
+                                          view.wrapper->SizeBytes(), view.lease};
+                    })) return std::nullopt;
+        }
+        offset += count;
+    }
+    return batch;
+}
+
 bool DirectMemory::RetireLeasesAfterSplice(std::vector<std::shared_ptr<void>>& leases, u64 tick) {
     if (!leases.empty() && tick == 0) return false;
     auto cleanup = import_cleanup;

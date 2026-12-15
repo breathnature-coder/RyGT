@@ -2,7 +2,7 @@
 name: PS4 Pro renderer validation
 on:
   push:
-    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci, perf/ps4pro-native-60fps-phase6-ci, perf/ps4pro-native-60fps-phase7-ci]
+    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci, perf/ps4pro-native-60fps-phase6-ci, perf/ps4pro-native-60fps-phase7-ci, perf/ps4pro-native-60fps-phase8-ci]
   workflow_dispatch:
 permissions:
   contents: read
@@ -66,6 +66,14 @@ jobs:
               -I renderer renderer/ryty_gpu/tests/region_refresh_copy_batch_test.cpp \
               -o /tmp/region_refresh_copy_batch_san
           /tmp/region_refresh_copy_batch_san
+          # PERF-SGT-910: verify complete imported coverage and exact retained leases.
+          g++ -O3 -std=c++20 -Wall -Wextra -Werror -I renderer/src \
+              renderer/ryty_gpu/tests/imported_part_batch_test.cpp -o /tmp/imported_part_batch_test
+          /tmp/imported_part_batch_test
+          g++ -O1 -g -std=c++20 -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -I renderer/src renderer/ryty_gpu/tests/imported_part_batch_test.cpp \
+              -o /tmp/imported_part_batch_san
+          /tmp/imported_part_batch_san
   windows-renderer:
     needs: host-test
     runs-on: windows-2022
