@@ -2,7 +2,7 @@
 name: PS4 Pro renderer validation
 on:
   push:
-    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci, perf/ps4pro-native-60fps-phase6-ci, perf/ps4pro-native-60fps-phase7-ci, perf/ps4pro-native-60fps-phase8-ci, perf/ps4pro-native-60fps-phase9-ci, perf/ps4pro-native-60fps-phase10-ci, perf/ps4pro-native-60fps-phase11-ci, perf/ps4pro-native-60fps-phase12-ci, perf/ps4pro-native-60fps-phase13-ci, perf/ps4pro-native-60fps-phase14-ci, perf/ps4pro-native-60fps-phase15-ci, perf/ps4pro-native-60fps-phase16-ci, perf/ps4pro-native-60fps-phase17-ci, perf/ps4pro-native-60fps-phase18-ci, perf/ps4pro-native-60fps-phase19-ci]
+    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci, perf/ps4pro-native-60fps-phase6-ci, perf/ps4pro-native-60fps-phase7-ci, perf/ps4pro-native-60fps-phase8-ci, perf/ps4pro-native-60fps-phase9-ci, perf/ps4pro-native-60fps-phase10-ci, perf/ps4pro-native-60fps-phase11-ci, perf/ps4pro-native-60fps-phase12-ci, perf/ps4pro-native-60fps-phase13-ci, perf/ps4pro-native-60fps-phase14-ci, perf/ps4pro-native-60fps-phase15-ci, perf/ps4pro-native-60fps-phase16-ci, perf/ps4pro-native-60fps-phase17-ci, perf/ps4pro-native-60fps-phase18-ci, perf/ps4pro-native-60fps-phase19-ci, perf/ps4pro-native-60fps-phase20-ci]
   workflow_dispatch:
 permissions:
   contents: read
@@ -139,6 +139,14 @@ jobs:
           g++ -O1 -g -std=c++20 -fsanitize=address,undefined -fno-omit-frame-pointer \
               -I renderer -I renderer/src renderer/ryty_gpu/tests/local_upload_barrier_batch_test.cpp -o /tmp/local_upload_barrier_batch_san
           /tmp/local_upload_barrier_batch_san
+          # PERF-SGT-922: stack-backed mip copy lists and lossless large-list fallback.
+          g++ -O3 -std=c++20 -Wall -Wextra -Werror -I renderer -I renderer/src \
+              renderer/ryty_gpu/tests/image_copy_regions_test.cpp -o /tmp/image_copy_regions_test
+          /tmp/image_copy_regions_test
+          g++ -O1 -g -std=c++20 -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -I renderer -I renderer/src renderer/ryty_gpu/tests/image_copy_regions_test.cpp \
+              -o /tmp/image_copy_regions_san
+          /tmp/image_copy_regions_san
   windows-renderer:
     needs: host-test
     runs-on: windows-2022

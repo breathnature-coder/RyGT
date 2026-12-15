@@ -2543,25 +2543,10 @@ void VulkanCommandList::CopyBuffer(const Buffer* src, u64 src_offset, const Buff
 }
 
 namespace {
-std::vector<vk::BufferImageCopy> ToVkRegions(std::span<const BufferImageCopy> regions) {
-    std::vector<vk::BufferImageCopy> out;
-    out.reserve(regions.size());
-    for (const BufferImageCopy& region : regions) {
-        out.push_back({
-            .bufferOffset = region.buffer_offset,
-            .bufferRowLength = region.buffer_row_texels,
-            .bufferImageHeight = region.buffer_image_rows,
-            .imageSubresource{
-                .aspectMask = ToVkAspect(region.aspect),
-                .mipLevel = region.mip,
-                .baseArrayLayer = region.base_layer,
-                .layerCount = region.layers,
-            },
-            .imageOffset{region.offset[0], region.offset[1], region.offset[2]},
-            .imageExtent{region.extent[0], region.extent[1], region.extent[2]},
-        });
-    }
-    return out;
+auto ToVkRegions(std::span<const BufferImageCopy> regions) {
+    // PERF-SGT-922: ordinary mip lists fit inline. Retain a heap fallback for
+    // arbitrary RHI callers with more than 16 regions, without splitting commands.
+    return EncodeBufferImageCopies<vk::BufferImageCopy>(regions, ToVkAspect);
 }
 } // namespace
 
@@ -2580,7 +2565,7 @@ void VulkanCommandList::CopyBufferToImage(const Buffer* src, const Image* dst,
     const auto out = ToVkRegions(regions);
     C().copyBufferToImage(static_cast<const VulkanBuffer*>(src)->buffer,
                           static_cast<const VulkanImage*>(dst)->image, vk::ImageLayout::eGeneral,
-                          vk::ArrayProxy<const vk::BufferImageCopy>(out));
+                          vk::ArrayProxy<const vk::BufferImageCopy>(static_cast<u32>(out.size()), out.data()));
 }
 
 void VulkanCommandList::CopyImageToBuffer(const Image* src, const Buffer* dst,
@@ -2591,7 +2576,7 @@ void VulkanCommandList::CopyImageToBuffer(const Image* src, const Buffer* dst,
     const auto out = ToVkRegions(regions);
     C().copyImageToBuffer(static_cast<const VulkanImage*>(src)->image, vk::ImageLayout::eGeneral,
                           static_cast<const VulkanBuffer*>(dst)->buffer,
-                          vk::ArrayProxy<const vk::BufferImageCopy>(out));
+                          vk::ArrayProxy<const vk::BufferImageCopy>(static_cast<u32>(out.size()), out.data()));
 }
 
 void VulkanCommandList::FillBuffer(const Buffer* dst, u64 offset, u64 size, u32 value) {

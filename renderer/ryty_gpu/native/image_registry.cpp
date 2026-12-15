@@ -2106,26 +2106,10 @@ void ImageRegistry::CpuWrite(VAddr address, u64 size, u64 exact) {
     });
 }
 
-std::vector<Rhi::BufferImageCopy> MipCopies(const VideoCore::ImageInfo& info) {
-    std::vector<Rhi::BufferImageCopy> copies;
-    for (u32 m = 0; m < info.resources.levels; ++m) {
-        const u32 width = std::max(info.size.width >> m, 1u);
-        const u32 height = std::max(info.size.height >> m, 1u);
-        const u32 depth = info.props.is_volume ? std::max(info.size.depth >> m, 1u) : 1u;
-        const auto [mip_size, mip_pitch, mip_height, mip_offset] = info.mips_layout[m];
-        copies.push_back({
-            .buffer_offset = mip_offset,
-            .buffer_row_texels = mip_pitch,
-            .buffer_image_rows = mip_height,
-            .mip = m,
-            .base_layer = 0,
-            .layers = info.resources.layers,
-            .extent = {mip_pitch ? std::min<u32>(mip_pitch, width) : width,
-                       mip_height ? std::min<u32>(mip_height, height) : height, depth},
-            .aspect = static_cast<u8>(info.props.is_depth ? Rhi::AspectDepth : Rhi::AspectColor),
-        });
-    }
-    return copies;
+Rhi::CopyRegionList<Rhi::BufferImageCopy> MipCopies(const VideoCore::ImageInfo& info,
+                                                   u64 buffer_offset) {
+    static_assert(VideoCore::MAX_MIPS <= Rhi::InlineCopyRegionCount);
+    return Rhi::BuildMipCopyRegions(info, buffer_offset);
 }
 
 std::unique_ptr<Rhi::Buffer> ImageRegistry::TilingParamsBuffer(const VideoCore::ImageInfo& info) {
@@ -2659,10 +2643,7 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
             if (temporary) staging.push_back(std::move(temporary));
         }
         trace.Next(12);
-        auto copies = MipCopies(info);
-        for (auto& copy : copies) {
-            copy.buffer_offset += linear_offset;
-        }
+        const auto copies = MipCopies(info, linear_offset);
         trace.Next(13);
         list.CopyBufferToImage(linear, entry->image.get(), copies);
         if (LayerSamplesEnabled() && entry->from_cpu && info.resources.layers >= 16 && size > HashedSize &&
@@ -2928,10 +2909,7 @@ bool ImageRegistry::RecordDownload(Rhi::CommandList& list, ImageEntry& entry, co
         return false;
     }
     if (!info.props.is_tiled && !info.props.is_bgr_packed_float) {
-        auto copies = MipCopies(info);
-        for (auto& copy : copies) {
-            copy.buffer_offset += out_offset;
-        }
+        const auto copies = MipCopies(info, out_offset);
         list.CopyImageToBuffer(entry.image.get(), &out, copies);
         if (batch) batch->copied = true;
         return true;
@@ -2955,10 +2933,7 @@ bool ImageRegistry::RecordDownload(Rhi::CommandList& list, ImageEntry& entry, co
         const u64 linear_offset = batch->used;
         const u64 tiled_offset = linear_offset + step;
         batch->used = tiled_offset + step;
-        auto copies = MipCopies(info);
-        for (auto& copy : copies) {
-            copy.buffer_offset += linear_offset;
-        }
+        const auto copies = MipCopies(info, linear_offset);
         list.CopyImageToBuffer(entry.image.get(), batch->scratch.get(), copies);
         // PERF-SGT-178 (SHADGT_WRITEBACK_KEEP_PADDING=1, off by default): the padding the
         // re-tiling leaves unwritten comes from a copy in video memory, made at the picture's

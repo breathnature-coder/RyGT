@@ -617,7 +617,8 @@ private:
 };
 
 /// The buffer-to-image copies of every mip of an image in its guest (untiled) layout.
-std::vector<Rhi::BufferImageCopy> MipCopies(const VideoCore::ImageInfo& info);
+Rhi::CopyRegionList<Rhi::BufferImageCopy> MipCopies(const VideoCore::ImageInfo& info,
+                                                   u64 buffer_offset = 0);
 
 /// Whether two layouts at the same address can share one image (the cached one's colour format
 /// may differ from the request's when the texel size is the same).

@@ -24,6 +24,7 @@
 
 #include "common/types.h"
 #include "ryty_gpu/native/rhi/barrier_scope.h"
+#include "ryty_gpu/native/rhi/image_copy_regions.h"
 
 namespace Native::Rhi {
 
@@ -99,7 +100,6 @@ struct ImageDesc {
 
 enum class ViewDim : u8 { D1, D1Array, D2, D2Array, D3, Cube, CubeArray };
 enum class Swizzle : u8 { Identity, Zero, One, R, G, B, A };
-enum ImageAspect : u8 { AspectColor = 1, AspectDepth = 2, AspectStencil = 4 };
 
 struct ImageViewDesc {
     ViewDim dim = ViewDim::D2;
@@ -396,18 +396,6 @@ struct DynamicDepthStencilState {
 enum class CommandListLevel : u8 {
     Primary,   ///< submitted with Queue::Submit
     Secondary, ///< run inside another API's command buffer (see NativeHandle, MarkExecuted)
-};
-
-struct BufferImageCopy {
-    u64 buffer_offset = 0;
-    u32 buffer_row_texels = 0; ///< 0: tightly packed
-    u32 buffer_image_rows = 0;
-    u32 mip = 0;
-    u32 base_layer = 0;
-    u32 layers = 1;
-    std::array<s32, 3> offset{};
-    std::array<u32, 3> extent{1, 1, 1};
-    u8 aspect = AspectColor;
 };
 
 /// A list of GPU commands, recorded by one thread at a time.
