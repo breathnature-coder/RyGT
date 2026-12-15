@@ -18,7 +18,7 @@ struct Layers {
 };
 struct Copy {
     Layers srcSubresource, dstSubresource;
-    std::uint32_t extent{};
+    std::uint32_t extent{}, srcOffset{}, dstOffset{};
     bool operator==(const Copy&) const = default;
 };
 using Transfer = std::pair<int, Copy>;
@@ -148,8 +148,108 @@ void CheckImages() {
     }
     std::cout << "2048 randomized image-copy streams: exact regions/order, overlap and alias fallback passed\n";
 }
+// PERF-SGT-918: emulate copy contents independently of the batch planner.
+// Every requested copy is executed by the oracle, while optimized copies
+// execute only when emitted. Distinct source images are immutable; self copies
+// read back from the destination, making unsafe reorder/elision observable.
+void CheckDedup() {
+    constexpr int dst = 3;
+    using Texels = std::array<std::array<std::array<std::uint32_t, 8>, 4>, 8>;
+    const auto run = [&](const std::vector<Transfer>& transfers, bool dedup) {
+        std::array<Texels, 4> baseline{};
+        for (unsigned i = 0; i < baseline.size(); ++i)
+            for (unsigned m = 0; m < 8; ++m)
+                for (unsigned l = 0; l < 4; ++l)
+                    for (unsigned x = 0; x < 8; ++x)
+                        baseline[i][m][l][x] = (i * 8 + m) * 32 + l * 8 + x;
+        auto actual = baseline;
+        auto copy = [&](auto& images, int src, const Copy& c) {
+            const auto before = images[src];
+            for (unsigned l = 0; l < c.dstSubresource.layerCount; ++l)
+                for (unsigned x = 0; x < c.extent; ++x)
+                    images[dst][c.dstSubresource.mipLevel][c.dstSubresource.baseArrayLayer + l]
+                        [c.dstOffset + x] = before[c.srcSubresource.mipLevel]
+                        [c.srcSubresource.baseArrayLayer + l][c.srcOffset + x];
+        };
+        Native::ImageSubresourceCopyBatch<int, Copy> batch(dst, dedup);
+        std::size_t omitted = 0, emitted = 0;
+        auto emit = [&](int src, std::span<const Copy> copies) {
+            for (const auto& c : copies) {
+                copy(actual, src, c);
+                ++emitted;
+            }
+        };
+        for (const auto& [src, c] : transfers) {
+            copy(baseline, src, c);
+            if (!batch.Add(src, c, emit)) ++omitted;
+        }
+        batch.Flush(emit);
+        assert(emitted + omitted == transfers.size());
+        assert(actual == baseline);
+        return omitted;
+    };
+
+    // Model FIX-207: for every selected mip, repeat the remaining mip tail.
+    std::vector<Transfer> tail;
+    for (unsigned first = 0; first < 8; ++first)
+        for (unsigned m = first; m < 8; ++m)
+            tail.emplace_back(1, Copy{{m, 0, 4}, {m, 0, 4}, 8});
+    assert(run(tail, false) == 0);
+    assert(run(tail, true) == 28); // 36 -> 8, not an FPS or workload estimate
+
+    const Copy a{{0, 0, 1}, {0, 0, 1}, 4};
+    auto b = a;
+    b.dstOffset = 1;
+    auto c = a;
+    c.srcOffset = 1;
+    auto d = a;
+    d.extent = 5;
+    // A conflicting region, another source, or a self copy forces a flush,
+    // even if an identical region was requested earlier.
+    assert(run({{1, a}, {1, b}, {1, a}}, true) == 0);
+    assert(run({{1, a}, {1, c}, {1, a}}, true) == 0);
+    assert(run({{1, a}, {1, d}, {1, a}}, true) == 0);
+    assert(run({{1, a}, {2, a}, {1, a}}, true) == 0);
+    assert(run({{1, a}, {dst, b}, {1, a}}, true) == 0);
+    assert(run({{dst, b}, {dst, b}}, true) == 0);
+
+    // Full batches may still eliminate an exact repeat, but cannot overrun.
+    std::vector<Transfer> full;
+    for (unsigned m = 0; m < 8; ++m)
+        for (unsigned l = 0; l < 2; ++l)
+            full.emplace_back(1, Copy{{m, l, 1}, {m, l, 1}, 8});
+    full.push_back(full.front());
+    full.emplace_back(1, Copy{{0, 2, 1}, {0, 2, 1}, 8});
+    full.push_back(full.front());
+    assert(run(full, true) == 1);
+
+    std::mt19937 rng(918);
+    std::size_t omitted = 0;
+    for (unsigned trial = 0; trial < 1024; ++trial) {
+        std::vector<Transfer> copies;
+        for (unsigned i = 0; i < 128; ++i) {
+            if (!copies.empty() && rng() % 3 == 0) {
+                const auto repeat = copies[rng() % copies.size()];
+                copies.push_back(repeat);
+                continue;
+            }
+            const std::uint32_t n = rng() % 4 + 1, len = rng() % 8 + 1;
+            auto layers = [&] {
+                return Layers{std::uint32_t(rng() % 8), std::uint32_t(rng() % (5 - n)), n};
+            };
+            copies.emplace_back(rng() % 4, Copy{
+                layers(), layers(), len, std::uint32_t(rng() % (9 - len)),
+                std::uint32_t(rng() % (9 - len))});
+        }
+        omitted += run(copies, true);
+    }
+    assert(omitted > 0);
+    std::cout << "PERF-SGT-918: 36 repeated mip regions -> 8, 1024 randomized byte-content "
+                 "streams passed; " << omitted << " exact duplicate regions omitted\n";
+}
 }
 int main() {
     CheckBarriers();
     CheckImages();
+    CheckDedup();
 }

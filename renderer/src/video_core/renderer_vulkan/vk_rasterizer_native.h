@@ -2242,6 +2242,7 @@ private:
         u64 region_refresh_guarded_retries = 0;
         // PERF-SGT-913: physically omitted barriers and batched image copies.
         u64 global_barriers_reused = 0, source_copy_regions = 0, source_copy_commands = 0;
+        u64 source_copy_duplicates = 0; // PERF-SGT-918
         // PERF-SGT-917: actual direct/staged recordings and omitted copy payload.
         u64 depth_twin_direct = 0, depth_twin_staged = 0, depth_twin_payload_avoided = 0;
 #endif

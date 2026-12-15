@@ -16904,16 +16904,29 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         const char* env = std::getenv("SHADGT_NATIVE_SOURCE_COPY_BATCH");
         return !(env && env[0] == '0');
     }();
-    Native::ImageSubresourceCopyBatch<vk::Image, vk::ImageCopy> copy_batch(dst);
+    // PERF-SGT-918: FIX-207's whole-source mip tail may be repeated by another
+    // pick in the same refresh. All rewrites/uploads precede this batch; only
+    // discard an identical pending copy, never a previous submitted copy.
+    static const bool dedup_sources = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_SOURCE_COPY_DEDUP");
+        return !(env && env[0] == '0');
+    }();
+    Native::ImageSubresourceCopyBatch<vk::Image, vk::ImageCopy> copy_batch(dst, dedup_sources);
     const auto emit = [&](vk::Image src, std::span<const vk::ImageCopy> copies) {
         CmdBuf{s.cmd}.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral,
             vk::ArrayProxy<const vk::ImageCopy>{static_cast<u32>(copies.size()), copies.data()});
         NATIVE_DIAGNOSTIC(++stats.source_copy_commands);
     };
     const auto queue_copy = [&](vk::Image src, const vk::ImageCopy& copy) {
+        if (batch_sources) {
+            if (!copy_batch.Add(src, copy, emit)) {
+                NATIVE_DIAGNOSTIC(++stats.source_copy_duplicates);
+                return;
+            }
+        } else {
+            emit(src, std::span<const vk::ImageCopy>{&copy, 1});
+        }
         NATIVE_DIAGNOSTIC(++stats.source_copy_regions);
-        if (batch_sources) copy_batch.Add(src, copy, emit);
-        else emit(src, std::span<const vk::ImageCopy>{&copy, 1});
     };
     for (const auto& pick : picks) {
         const auto& place = pick.place;
@@ -29463,6 +29476,11 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     }
     stats.region_refresh_guarded_pages = stats.region_refresh_guarded_calls = 0;
     stats.region_refresh_guarded_retries = 0;
+    if (stats.source_copy_duplicates) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-918: duplicate pending source copy regions skipped {}",
+                 stats.source_copy_duplicates);
+    }
+    stats.source_copy_duplicates = 0;
     if (stats.global_barriers_reused || stats.source_copy_regions) {
         LOG_INFO(Render_Vulkan, "PERF-SGT-913: {} adjacent full barriers reused; {} source image regions in {} copy commands",
                  stats.global_barriers_reused, stats.source_copy_regions, stats.source_copy_commands);

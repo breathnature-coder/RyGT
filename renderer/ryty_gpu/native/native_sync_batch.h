@@ -45,23 +45,33 @@ template<class Image, class Copy, std::size_t Capacity = 16>
 class ImageSubresourceCopyBatch {
     static_assert(Capacity > 0);
 public:
-    explicit ImageSubresourceCopyBatch(Image destination) : dst(destination) {}
+    // PERF-SGT-918: exact duplicate copies already in the pending batch are
+    // redundant when the caller proves that its source images are independent
+    // and immutable until Flush. Keep the default strict for other callers.
+    explicit ImageSubresourceCopyBatch(Image destination, bool deduplicate = false)
+        : dst(destination), deduplicate(deduplicate) {}
 
     template<class Emit>
-    void Add(Image source, const Copy& copy, Emit&& emit) {
+    bool Add(Image source, const Copy& copy, Emit&& emit) {
         if (source == dst || !copy.srcSubresource.layerCount || !copy.dstSubresource.layerCount) {
             Flush(emit);
             emit(source, std::span<const Copy>{&copy, 1});
-            return;
+            return true;
         }
-        bool compatible = count && source == src && count < Capacity;
+        bool compatible = count && source == src && (count < Capacity || deduplicate);
         for (std::size_t i = 0; compatible && i < count; ++i) {
-            compatible = CopyLayersDisjoint(copies[i].srcSubresource, copy.srcSubresource) &&
-                         CopyLayersDisjoint(copies[i].dstSubresource, copy.dstSubresource);
+            if (!CopyLayersDisjoint(copies[i].srcSubresource, copy.srcSubresource) ||
+                !CopyLayersDisjoint(copies[i].dstSubresource, copy.dstSubresource)) {
+                // Both sides are disjoint within this pending batch. Thus an
+                // exact match cannot have been overwritten by another region.
+                if (deduplicate && copies[i] == copy) return false;
+                compatible = false;
+            }
         }
-        if (!compatible) Flush(emit);
+        if (!compatible || count == Capacity) Flush(emit);
         src = source;
         copies[count++] = copy;
+        return true;
     }
 
     template<class Emit>
@@ -75,5 +85,6 @@ private:
     Image dst{}, src{};
     std::array<Copy, Capacity> copies{};
     std::size_t count{};
+    bool deduplicate{};
 };
 } // namespace Native

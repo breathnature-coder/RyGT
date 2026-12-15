@@ -2,7 +2,7 @@
 name: PS4 Pro renderer validation
 on:
   push:
-    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci, perf/ps4pro-native-60fps-phase6-ci, perf/ps4pro-native-60fps-phase7-ci, perf/ps4pro-native-60fps-phase8-ci, perf/ps4pro-native-60fps-phase9-ci, perf/ps4pro-native-60fps-phase10-ci, perf/ps4pro-native-60fps-phase11-ci, perf/ps4pro-native-60fps-phase12-ci, perf/ps4pro-native-60fps-phase13-ci, perf/ps4pro-native-60fps-phase14-ci, perf/ps4pro-native-60fps-phase15-ci]
+    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci, perf/ps4pro-native-60fps-phase6-ci, perf/ps4pro-native-60fps-phase7-ci, perf/ps4pro-native-60fps-phase8-ci, perf/ps4pro-native-60fps-phase9-ci, perf/ps4pro-native-60fps-phase10-ci, perf/ps4pro-native-60fps-phase11-ci, perf/ps4pro-native-60fps-phase12-ci, perf/ps4pro-native-60fps-phase13-ci, perf/ps4pro-native-60fps-phase14-ci, perf/ps4pro-native-60fps-phase15-ci, perf/ps4pro-native-60fps-phase16-ci]
   workflow_dispatch:
 permissions:
   contents: read
