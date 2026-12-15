@@ -16557,6 +16557,24 @@ u64 NativeRenderer::SubVersion(Native::ImageEntry& entry, u32 mip, u32 layer) {
     return entry.sub_versions[at];
 }
 
+// PERF-SGT-919: these version readers run on the ordered renderer, like the
+// writes to sub_versions. Snapshot one requested row under its existing lock.
+bool NativeRenderer::SubVersionBatchOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_SUB_VERSION_BATCH");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+void NativeRenderer::ReadSubVersionRun(Native::ImageEntry& entry, u32 mip, u32 first,
+                                       std::span<u64> versions) {
+    const u64 whole = entry.write_version.load(std::memory_order_relaxed);
+    std::scoped_lock lock{entry.sources_mutex};
+    Native::ReadSubresourceVersionRun(entry.sub_versions, whole,
+        std::max<u32>(entry.info.resources.layers, 1), mip, first, versions);
+}
+
 void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at,
                                          const DrawnRange* range) {
     if (!entry) {
@@ -16803,6 +16821,10 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
             u64 version;
         };
         boost::container::small_vector<LayerPick, 64> best;
+        // PERF-SGT-919: retain exactly the old winning-source and tie order.
+        const bool batch_versions = SubVersionBatchOn();
+        Native::SubresourcePickIndex best_index;
+        std::array<u64, 64> dst_versions;
         // PERF-GT7-135: kept by the thread, as `sources` above (the nested refreshes of FIX-207 are
         // over by now): each source's copy had a list allocated and freed at every refresh.
         static thread_local std::vector<u64> source_subs;
@@ -16825,6 +16847,10 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
                 source_subs = source->sub_versions;
             }
             const u64 source_version = source->write_version.load(std::memory_order_relaxed);
+            if (batch_versions && count > 1) {
+                ReadSubVersionRun(texture, u32(place.mip), u32(place.layer),
+                                  std::span{dst_versions}.first(count));
+            }
             for (u32 offset = 0; offset < count; ++offset) {
                 const u32 src_layer = u32(place.src_layer) + offset;
                 const size_t at = size_t(place.src_mip) * src_layers + src_layer;
@@ -16834,17 +16860,33 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
                 }
                 const u32 layer = u32(place.layer) + offset;
                 const u32 key = (u32(place.mip) << 16) | layer;
-                const u64 holds =
-                    std::max({held[key], SubVersion(texture, u32(place.mip), layer), foreign});
+                u64 holds;
+                if (batch_versions) {
+                    const auto copied = held.find(key); // do not insert empty versions
+                    const u64 own_sub = count > 1 ? dst_versions[offset]
+                                                  : SubVersion(texture, u32(place.mip), layer);
+                    holds = std::max({copied != held.end() ? copied->second : u64{0},
+                                      own_sub, foreign});
+                } else {
+                    holds = std::max({held[key], SubVersion(texture, u32(place.mip), layer),
+                                      foreign});
+                }
                 if (version <= holds) {
                     continue;
                 }
-                const auto same = std::ranges::find_if(
-                    best, [&](const LayerPick& pick) { return pick.key == key; });
-                if (same == best.end()) {
+                size_t index = Native::SubresourcePickIndex::Missing;
+                if (batch_versions && Native::SubresourcePickIndex::Supports(key)) {
+                    index = best_index.Find(key);
+                } else {
+                    const auto same = std::ranges::find_if(
+                        best, [&](const LayerPick& pick) { return pick.key == key; });
+                    if (same != best.end()) index = size_t(same - best.begin());
+                }
+                if (index == Native::SubresourcePickIndex::Missing) {
+                    if (batch_versions) best_index.Remember(key, best.size());
                     best.push_back({key, source, place, offset, version});
-                } else if (version > same->version) {
-                    *same = {key, source, place, offset, version};
+                } else if (version > best[index].version) {
+                    best[index] = {key, source, place, offset, version};
                 }
             }
         }
@@ -17254,6 +17296,17 @@ void NativeRenderer::SyncPartFromWholes(Native::ImageEntry& part, const DrawnRan
         boost::container::small_vector<std::pair<u32, u64>, 32> taken; // part layer, version
         const u32 last = std::min<u32>(u32(range.layer) + std::max<u32>(range.layers, 1),
                                        part_layers);
+        // PERF-SGT-919: after RefreshSources, read each row once instead of
+        // taking two locks for every candidate layer. No persistent cache.
+        std::array<u64, 64> whole_versions, part_versions;
+        const bool batch_versions = SubVersionBatchOn() && last > u32(range.layer) &&
+                                    last - u32(range.layer) >= 4;
+        if (batch_versions) {
+            ReadSubVersionRun(*whole, whole_mip, 0,
+                              std::span{whole_versions}.first(whole_layers));
+            ReadSubVersionRun(part, range.mip, u32(range.layer),
+                              std::span{part_versions}.first(last - u32(range.layer)));
+        }
         for (u32 layer = range.layer; layer < last; ++layer) {
             if (layer < u32(place.src_layer)) {
                 continue;
@@ -17264,9 +17317,12 @@ void NativeRenderer::SyncPartFromWholes(Native::ImageEntry& part, const DrawnRan
             }
             // What the whole holds there: its own drawing, or the newest part copied in.
             const auto copied = held.find((whole_mip << 16) | whole_layer);
-            const u64 version = std::max(SubVersion(*whole, whole_mip, whole_layer),
+            const u64 version = std::max(batch_versions ? whole_versions[whole_layer]
+                                : SubVersion(*whole, whole_mip, whole_layer),
                                          copied != held.end() ? copied->second : u64{0});
-            if (version <= SubVersion(part, range.mip, layer)) {
+            const u64 part_version = batch_versions ? part_versions[layer - u32(range.layer)]
+                                                     : SubVersion(part, range.mip, layer);
+            if (version <= part_version) {
                 continue;
             }
             if (!runs.empty() && runs.back().part_layer + runs.back().count == layer &&

@@ -47,6 +47,7 @@
 #include "video_core/renderer_vulkan/binding_command_memo.h"
 #include "ryty_gpu/native/same_texel.h"
 #include "ryty_gpu/native/native_sync_batch.h"
+#include "ryty_gpu/native/subresource_version_batch.h"
 #include "ryty_gpu/native/retired_snapshot_pool.h"
 #include "ryty_gpu/native/writeback_plan.h"
 #include "ryty_gpu/ryty_upscale.h"
@@ -1648,6 +1649,9 @@ private:
     /// FIX-208: the version of one subresource (the picture's when it keeps none of its own).
     static u64 SubVersion(Native::ImageEntry& entry, u32 mip, u32 layer);
     static bool SubVersionsOn();
+    static bool SubVersionBatchOn();
+    static void ReadSubVersionRun(Native::ImageEntry& entry, u32 mip, u32 first,
+                                  std::span<u64> versions); // PERF-SGT-919
     /// NAT-104: copies the newer pictures of the render targets a texture is made of into it.
     void RefreshSources(Native::ImageEntry& texture);
     void CheckAndRefreshSources(Native::ImageEntry& texture);
