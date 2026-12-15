@@ -5273,23 +5273,42 @@ void NativeRenderer::GlobalBarrier([[maybe_unused]] std::source_location where) 
     Stream& s = Ctx().stream;
     EndRendering(0, where);
     ++s.resource_recording_serial;
-    const vk::MemoryBarrier2 barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-    };
-    s.cmd.pipelineBarrier2(vk::DependencyInfo{
-        .memoryBarrierCount = 1,
-        .pMemoryBarriers = &barrier,
-    }, where);
+    // PERF-SGT-913: only coalesce proven adjacent full barriers on the normal
+    // deferred recorder. Inspect AFTER EndRendering (which may append work).
+    // Keep every CPU-side effect, serial advance and writeback below.
+    static const bool reuse_full_barriers = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_ADJACENT_BARRIERS");
+        return !(env && env[0] == '0');
+    }();
+    CommandRing* ring = s.cmd.Ring();
+    const bool can_reuse = reuse_full_barriers && ring && s.list &&
+        !ParallelRecordingRequested() && !Scheduler::ThreadRing() &&
+        !s.gpu_timing && writebacks.empty();
+    const bool reused = can_reuse &&
+        s.full_barrier_receipt.Matches(ring, s.list, s.serial, ring->Recorded());
+    if (!reused) {
+        const vk::MemoryBarrier2 barrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        s.cmd.pipelineBarrier2(vk::DependencyInfo{
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &barrier,
+        }, where);
+        if (can_reuse) s.full_barrier_receipt.Remember(ring, s.list, s.serial, ring->Recorded());
+        else s.full_barrier_receipt.Invalidate();
+        NATIVE_DIAGNOSTIC(++stats.barriers);
+    } else {
+        NATIVE_DIAGNOSTIC(++stats.global_barriers_reused);
+    }
     GpuTimeMark(s); // DIAG-GT7-001
     s.written.clear();
     s.buffers_written = false;
     s.attach_dirty.clear();
     s.read.clear();
     s.run_texels.Clear();
-    NATIVE_DIAGNOSTIC(++stats.barriers);
     FlushWritebacks();
 }
 
@@ -16875,6 +16894,23 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
     PrepareImages(std::span<const Native::ImageEntry* const>{&self, 1});
     GlobalBarrier();  // the sources' pictures are written
     const vk::Image dst{Handle<VkImage_T>(texture.image->NativeHandle())};
+    // PERF-SGT-913: copies between independent native images, same source and
+    // disjoint mip/layer ranges, use a shared Vulkan call. Preserve order.
+    static const bool batch_sources = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_SOURCE_COPY_BATCH");
+        return !(env && env[0] == '0');
+    }();
+    Native::ImageSubresourceCopyBatch<vk::Image, vk::ImageCopy> copy_batch(dst);
+    const auto emit = [&](vk::Image src, std::span<const vk::ImageCopy> copies) {
+        CmdBuf{s.cmd}.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral,
+            vk::ArrayProxy<const vk::ImageCopy>{static_cast<u32>(copies.size()), copies.data()});
+        NATIVE_DIAGNOSTIC(++stats.source_copy_commands);
+    };
+    const auto queue_copy = [&](vk::Image src, const vk::ImageCopy& copy) {
+        NATIVE_DIAGNOSTIC(++stats.source_copy_regions);
+        if (batch_sources) copy_batch.Add(src, copy, emit);
+        else emit(src, std::span<const vk::ImageCopy>{&copy, 1});
+    };
     for (const auto& pick : picks) {
         const auto& place = pick.place;
         // FIX-GT7-127: into a block-compressed texture from a target of one texel per block, the
@@ -16912,8 +16948,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
             .dstOffset = {0, 0, 0},
             .extent = {width, height, 1},
         };
-        CmdBuf{s.cmd}.copyImage(vk::Image{Handle<VkImage_T>(pick.source->image->NativeHandle())},
-                                vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, region);
+        queue_copy(vk::Image{Handle<VkImage_T>(pick.source->image->NativeHandle())}, region);
         // FIX-207: a whole made of targets gives its other mips too (brought up to date above).
         bool whole = false;
         if (WholeSourcesOn()) {
@@ -16935,9 +16970,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
             mip.extent.height = std::max(std::min(texture.info.size.height >> (place.mip + m),
                                                   pick.source->info.size.height >> (place.src_mip + m)),
                                          1u);
-            CmdBuf{s.cmd}.copyImage(
-                vk::Image{Handle<VkImage_T>(pick.source->image->NativeHandle())},
-                vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, mip);
+            queue_copy(vk::Image{Handle<VkImage_T>(pick.source->image->NativeHandle())}, mip);
         }
         if (Rasterizer::Traced(texture.info.guest_address, texture.info.guest_size)) {
             LOG_WARNING(Render_Vulkan,
@@ -16979,6 +17012,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
                         place.mip, place.layer);
         }
     }
+    copy_batch.Flush(emit);
     s.written.push_back(&texture); // read after the next barrier
     if (traced) {
         std::string what;
@@ -17197,6 +17231,20 @@ void NativeRenderer::SyncPartFromWholes(Native::ImageEntry& part, const DrawnRan
                                    std::max(whole->info.size.width >> whole_mip, 1u));
         const u32 height = std::min(std::max(part.info.size.height >> range.mip, 1u),
                                     std::max(whole->info.size.height >> whole_mip, 1u));
+        const vk::Image src{Handle<VkImage_T>(whole->image->NativeHandle())};
+        const vk::Image dst{Handle<VkImage_T>(part.image->NativeHandle())};
+        static const bool batch_sources = [] {
+            const char* env = std::getenv("SHADGT_NATIVE_SOURCE_COPY_BATCH");
+            return !(env && env[0] == '0');
+        }();
+        Native::ImageSubresourceCopyBatch<vk::Image, vk::ImageCopy> copy_batch(dst);
+        const auto emit = [&](vk::Image image, std::span<const vk::ImageCopy> copies) {
+            CmdBuf{s.cmd}.copyImage(image, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral,
+                vk::ArrayProxy<const vk::ImageCopy>{static_cast<u32>(copies.size()), copies.data()});
+            NATIVE_DIAGNOSTIC(++stats.source_copy_commands);
+        };
+        // PERF-SGT-913: the chosen layer runs are independent; batch their
+        // copy regions before the existing post-copy full barrier.
         for (const auto& run : runs) {
             const vk::ImageCopy region{
                 .srcSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -17211,11 +17259,11 @@ void NativeRenderer::SyncPartFromWholes(Native::ImageEntry& part, const DrawnRan
                 .dstOffset = {0, 0, 0},
                 .extent = {width, height, 1},
             };
-            CmdBuf{s.cmd}.copyImage(vk::Image{Handle<VkImage_T>(whole->image->NativeHandle())},
-                                    vk::ImageLayout::eGeneral,
-                                    vk::Image{Handle<VkImage_T>(part.image->NativeHandle())},
-                                    vk::ImageLayout::eGeneral, region);
+            NATIVE_DIAGNOSTIC(++stats.source_copy_regions);
+            if (batch_sources) copy_batch.Add(src, region, emit);
+            else emit(src, std::span<const vk::ImageCopy>{&region, 1});
         }
+        copy_batch.Flush(emit);
         GlobalBarrier(); // before the draw writes the part
         {
             // The part holds those pictures now, as new as the whole's: copied back only once
@@ -29373,6 +29421,11 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     }
     stats.region_refresh_guarded_pages = stats.region_refresh_guarded_calls = 0;
     stats.region_refresh_guarded_retries = 0;
+    if (stats.global_barriers_reused || stats.source_copy_regions) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-913: {} adjacent full barriers reused; {} source image regions in {} copy commands",
+                 stats.global_barriers_reused, stats.source_copy_regions, stats.source_copy_commands);
+    }
+    stats.global_barriers_reused = stats.source_copy_regions = stats.source_copy_commands = 0;
     stats.region_refresh_pages = stats.region_refresh_ns = 0;
     stats.guest_buffer_calls = stats.guest_buffer_ns = 0;
     stats.mirror_binds = stats.mirrors_made = stats.mirror_made_bytes = stats.mirrors_dropped = 0;

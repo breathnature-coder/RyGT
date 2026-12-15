@@ -46,6 +46,7 @@
 #include "common/types.h"
 #include "video_core/renderer_vulkan/binding_command_memo.h"
 #include "ryty_gpu/native/same_texel.h"
+#include "ryty_gpu/native/native_sync_batch.h"
 #include "ryty_gpu/native/retired_snapshot_pool.h"
 #include "ryty_gpu/native/writeback_plan.h"
 #include "ryty_gpu/ryty_upscale.h"
@@ -399,6 +400,7 @@ private:
         /// stored without a key (FIX-GT7-081).
         Native::SameTexelRun run_texels;
         u64 resource_recording_serial = 0;
+        Native::FullBarrierReceipt full_barrier_receipt; // PERF-SGT-913
         /// NAT-140: attachments drawn since the last pass or global barrier, and pictures
         /// sampled since the last global barrier: what a new pass has to wait for.
         std::vector<const Native::ImageEntry*> attach_dirty;
@@ -2238,6 +2240,8 @@ private:
         // PERF-SGT-912: guarded page read batching.
         u64 region_refresh_guarded_pages = 0, region_refresh_guarded_calls = 0;
         u64 region_refresh_guarded_retries = 0;
+        // PERF-SGT-913: physically omitted barriers and batched image copies.
+        u64 global_barriers_reused = 0, source_copy_regions = 0, source_copy_commands = 0;
 #endif
         u64 region_partial_pages = 0, region_partial_bytes = 0; ///< FIX-173
         u64 region_whole_pages = 0, region_writebacks = 0;       ///< FIX-194
