@@ -40,6 +40,7 @@
 #include "ryty_gpu/native/descriptor_update_batch.h"
 #include "ryty_gpu/native/upload_phase_trace.h"
 #include "ryty_gpu/native/region_init_gaps.h"
+#include "ryty_gpu/native/mirror_growth_copy.h"
 #include "ryty_gpu/native/mapping_refresh.h"
 #include "ryty_gpu/native/writeback_plan.h"
 #include "ryty_gpu/native/page_download_ranges.h"
@@ -7099,6 +7100,12 @@ void NativeRenderer::MakePendingMirrors() {
     if (pending_mirrors.empty() || !Ctx().stream.list) {
         return;
     }
+    // PERF-SGT-908: experimental local-to-local mirror growth, off by default.
+    static const bool local_growth = [] {
+        const char* env = std::getenv("SHADGT_MIRROR_GROW_LOCAL");
+        return env && env[0] == '1';
+    }();
+    if (local_growth) SortRegionWrites();
     mirror_promotion_budget.BeginFrame(frame);
     const bool mirror_diag=MirrorDiagnosticEnabled();
     if (!mirror_promotion_budget.Available()) {
@@ -7302,6 +7309,30 @@ void NativeRenderer::MakePendingMirrors() {
             continue;
         }
         promotion_trace.Next(1);
+        Native::MirrorGrowthCopyPlan growth;
+        const auto eligible = [&](const Mirror& old) {
+            return old.begin >= begin && old.end <= end && old.buffer &&
+                old.dirty_pages.empty() && old.used_frame < frame &&
+                page_watches.TryAllTracked(old.begin, old.end);
+        };
+        if (local_growth && !copy_source && taken &&
+            !has_pending_region_writes.load(std::memory_order_acquire)) {
+            std::vector<Native::RegionInitRange> clean;
+            for (auto it = FirstMirror(begin); it != mirrors.end() && it->second.begin < end; ++it) {
+                if (eligible(it->second)) clean.push_back({it->second.begin, it->second.end});
+            }
+            growth = Native::PlanMirrorGrowthCopies(begin, end, clean);
+            if (!growth.local.empty()) {
+                // Source and a rejected destination must survive GPU execution.
+                Native::ReserveAdditional(s.keep, growth.local.size() + 1);
+                // Reserve for every overlapping mirror, including non-reused ones.
+                const auto first = FirstMirror(begin);
+                auto last = first;
+                while (last != mirrors.end() && last->second.begin < end) ++last;
+                Native::ReserveAdditional(retired_watch_ranges, static_cast<size_t>(std::distance(first, last)));
+            }
+        }
+        size_t guest_cursor = 0;
         std::unique_ptr<Native::Rhi::Buffer> buffer;
         MirrorWorker::Observation observation=MirrorWorker::Observation::None;
         bool source_callback=false;
@@ -7325,8 +7356,20 @@ void NativeRenderer::MakePendingMirrors() {
             return bool(buffer);
         }, [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset, u64 bytes) {
             const vk::Buffer dst{Handle<VkBuffer_T>(buffer->NativeHandle())};
-            s.cmd.copyBuffer(view.Handle(), dst, vk::BufferCopy{
-                .srcOffset = view_offset, .dstOffset = offset, .size = bytes});
+            if (growth.local.empty()) {
+                s.cmd.copyBuffer(view.Handle(), dst, vk::BufferCopy{
+                    .srcOffset = view_offset, .dstOffset = offset, .size = bytes});
+            } else {
+                // Keep DirectMemory's original full-range validation/guard;
+                // merely avoid copying the portions provided by old buffers.
+                const auto part_begin = begin + offset;
+                Native::VisitGuestMirrorPart(growth, guest_cursor, part_begin, part_begin + bytes,
+                    [&](u64 lo, u64 hi) {
+                        s.cmd.copyBuffer(view.Handle(), dst, vk::BufferCopy{
+                            .srcOffset = view_offset + lo - part_begin,
+                            .dstOffset = lo - begin, .size = hi - lo});
+                    });
+            }
         });
         if(mirror_diag) {
             u32 why=MirrorAcquirePending;
@@ -7366,15 +7409,46 @@ void NativeRenderer::MakePendingMirrors() {
             continue;
         }
 
+        // Recheck the clean sources at publication, after acquiring the destination.
+        // On any doubt abandon the incomplete copy, keep the old map, and retry.
+        if (!growth.local.empty()) {
+            bool valid = !has_pending_region_writes.load(std::memory_order_acquire);
+            for (const auto span : growth.local) {
+                const auto it = mirrors.find(span.begin);
+                if (it == mirrors.end() || it->second.end != span.end || !eligible(it->second)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid || has_pending_region_writes.load(std::memory_order_acquire)) {
+                s.keep.push_back(std::move(buffer));
+                s.buffers_written = true;
+                pending_mirrors.emplace_back(ranges[range_index]);
+                continue;
+            }
+            const vk::Buffer dst{Handle<VkBuffer_T>(buffer->NativeHandle())};
+            for (const auto span : growth.local) {
+                const auto& old = mirrors.find(span.begin)->second;
+                const vk::Buffer src{Handle<VkBuffer_T>(old.buffer->NativeHandle())};
+                s.cmd.copyBuffer(src, dst, vk::BufferCopy{
+                    .srcOffset = 0, .dstOffset = span.begin - begin, .size = span.end - span.begin});
+            }
+        }
         if(observation==MirrorWorker::Observation::Reused)NATIVE_DIAGNOSTIC(++stats.mirror_cross_address_reuses);
         if(mirror_diag)NoteMirrorDiagnostic(MirrorPromotionSuccess,~u64{0},~u64{0},begin,end,unmap_generation.load());
         promotion_trace.Next(3);
         ++buffer_generation; // Only actual map changes invalidate prepared draws.
         {
+            size_t local_cursor = 0;
             for (auto it = FirstMirror(begin); it != mirrors.end() && it->second.begin < end;) {
                 mirror_bytes -= it->second.end - it->second.begin;
                 retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
                 NoteOwnedMapChange(); // PERF-GT7-133
+                if (local_cursor < growth.local.size() &&
+                    growth.local[local_cursor].begin == it->second.begin) {
+                    s.keep.push_back(std::move(it->second.buffer));
+                    ++local_cursor;
+                }
                 it = mirrors.erase(it); // freed once the GPU is done with it
             }
             RebuildMirrorIndex(); // PERF-SGT-046
@@ -7392,6 +7466,7 @@ void NativeRenderer::MakePendingMirrors() {
         // DIAG-GTS-387: how much of what is copied was in a mirror already.
         NATIVE_DIAGNOSTIC(stats.mirrors_regrown += taken != 0);
         NATIVE_DIAGNOSTIC(stats.mirror_retaken_bytes += taken);
+        NATIVE_DIAGNOSTIC(stats.mirror_local_copy_bytes += growth.local_bytes);
         NATIVE_DIAGNOSTIC(stats.mirror_largest = std::max<u64>(stats.mirror_largest, end - begin));
         promotion_trace.Next(6);
         std::vector<VAddr> unfilled; // PERF-SGT-265
@@ -28724,11 +28799,12 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     if (stats.mirrors_made != 0) {
         LOG_INFO(Render_Vulkan,
                  "DIAG-GTS-387 (10 s): {} mirrors made ({:.1f} MB), {} of them over existing "
-                 "mirrors that held {:.1f} MB of it; largest {:.1f} MB",
+                 "mirrors that held {:.1f} MB of it; largest {:.1f} MB; GPU-local retained {:.1f} MB",
                  stats.mirrors_made, stats.mirror_made_bytes / 1048576.0, stats.mirrors_regrown,
-                 stats.mirror_retaken_bytes / 1048576.0, stats.mirror_largest / 1048576.0);
+                 stats.mirror_retaken_bytes / 1048576.0, stats.mirror_largest / 1048576.0,
+                 stats.mirror_local_copy_bytes / 1048576.0);
     }
-    stats.mirrors_regrown = stats.mirror_retaken_bytes = stats.mirror_largest = 0;
+    stats.mirrors_regrown = stats.mirror_retaken_bytes = stats.mirror_largest = stats.mirror_local_copy_bytes = 0;
     if (stats.image_check_calls != 0) {
         std::string text;
         for (const auto value : stats.image_check_ns) {

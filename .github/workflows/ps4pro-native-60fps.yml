@@ -2,7 +2,7 @@
 name: PS4 Pro renderer validation
 on:
   push:
-    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci]
+    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci, perf/ps4pro-native-60fps-phase6-ci]
   workflow_dispatch:
 permissions:
   contents: read
@@ -50,6 +50,14 @@ jobs:
               -I renderer renderer/ryty_gpu/tests/kept_set_table_churn_test.cpp \
               -o /tmp/kept_set_table_churn_san
           /tmp/kept_set_table_churn_san
+          # PERF-SGT-908: full byte coverage, watch transitions and split views.
+          g++ -O3 -std=c++20 -Wall -Wextra -Werror -pthread -I renderer -I renderer/src \
+              renderer/ryty_gpu/tests/mirror_growth_copy_test.cpp -o /tmp/mirror_growth_copy_test
+          /tmp/mirror_growth_copy_test
+          g++ -O1 -g -std=c++20 -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -pthread -I renderer -I renderer/src renderer/ryty_gpu/tests/mirror_growth_copy_test.cpp \
+              -o /tmp/mirror_growth_copy_san
+          /tmp/mirror_growth_copy_san
   windows-renderer:
     needs: host-test
     runs-on: windows-2022

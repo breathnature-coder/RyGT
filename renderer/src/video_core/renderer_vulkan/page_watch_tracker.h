@@ -20,6 +20,33 @@ public:
     template<class Apply> std::uint64_t Untrack(std::uint64_t begin, std::uint64_t end, Apply&& apply) {
         return Change<false>(begin,end,apply);
     }
+    // PERF-SGT-908: point-in-time proof for a clean old mirror. Never wait
+    // on a fault/protection transition, and never treat excluded pages as clean.
+    bool TryAllTracked(std::uint64_t begin, std::uint64_t end) {
+        if (begin >= end || begin % PageSize || end % PageSize) return false;
+        while (begin < end) {
+            const auto limit = begin + std::min(end - begin, RangeSize - begin % RangeSize);
+            const auto block = begin / RangeSize;
+            auto& shard = shards[block % ShardCount];
+            std::unique_lock lock{shard.mutex, std::try_to_lock};
+            if (!lock) return false;
+            const auto found = shard.ranges.find(block);
+            if (found == shard.ranges.end()) return false;
+            const auto excluded = shard.exclusions.find(block);
+            auto index = (begin % RangeSize) / PageSize;
+            const auto last = index + (limit - begin) / PageSize;
+            while (index < last) {
+                const auto count = std::min(last - index, 64 - index % 64);
+                const auto mask = ((~std::uint64_t{0}) >> (64 - count)) << (index % 64);
+                if ((found->second[index / 64] & mask) != mask ||
+                    (excluded != shard.exclusions.end() && (excluded->second[index / 64] & mask)))
+                    return false;
+                index += count;
+            }
+            begin = limit;
+        }
+        return true;
+    }
     // Snapshot while the native watch is still held; another fault cannot open the page
     // through this tracker before capture has completed.
     template<class Capture, class Apply>

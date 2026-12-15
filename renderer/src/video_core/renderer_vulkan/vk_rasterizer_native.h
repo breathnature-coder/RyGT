@@ -2301,6 +2301,9 @@ private:
         /// DIAG-GTS-387: mirrors made over existing ones, the bytes those held, and the
         /// largest mirror made.
         u64 mirrors_regrown = 0, mirror_retaken_bytes = 0, mirror_largest = 0;
+#ifndef NDEBUG
+        u64 mirror_local_copy_bytes = 0; // PERF-SGT-908
+#endif
         u64 mirror_binds = 0, mirrors_made = 0, mirror_made_bytes = 0, mirrors_dropped = 0,
             mirror_cross_address_reuses = 0,
             mirrors_evicted = 0, mirror_over_budget = 0, mirror_refresh_pages = 0; ///< NAT-150
