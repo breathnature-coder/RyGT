@@ -6196,7 +6196,7 @@ void NativeRenderer::ChunkFlushCheck() {
         return;
     }
     const u64 tick = r.scheduler.CurrentTick();
-    if (tick > 1 && r.scheduler.IsFree(tick - 1)) {
+    if (tick > 1 && r.scheduler.IsFreeForGpuFeed(tick - 1)) {
         Splice();
         r.scheduler.Flush();
     }

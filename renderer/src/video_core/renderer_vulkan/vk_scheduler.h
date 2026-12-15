@@ -501,6 +501,10 @@ public:
         return work_semaphore.IsFree(tick);
     }
 
+    /// PERF-SGT-914: optional early GPU feed, not an explicit wait. Avoid
+    /// probing a timeline value still pending in the CPU command thread.
+    [[nodiscard]] bool IsFreeForGpuFeed(u64 tick) noexcept;
+
     /// Returns the scheduler timeline semaphore.
     [[nodiscard]] Semaphore* GetWorkSemaphore() noexcept {
         return &work_semaphore;
@@ -555,6 +559,7 @@ private:
     void ReplayChunk(CommandRing& worker_ring, u64 start, u64 end);
 
     void PriorityPendingOpsThread(std::stop_token stoken);
+    bool PollSubmittedCompletion(u64 tick, bool& queried); // PERF-SGT-914
 
 #ifndef NDEBUG
     void PerfMonitorThread(std::stop_token stoken);
@@ -583,6 +588,8 @@ private:
 #ifndef NDEBUG
     std::atomic<u64> sync_waits{};
     std::atomic<u64> sync_wait_ns{};
+    // PERF-SGT-914: optional timeline polling statistics (debug only).
+    std::atomic<u64> timeline_unsubmitted{}, timeline_cached{}, timeline_queries{};
 #endif
     std::condition_variable_any event_cv;
     struct PendingOp {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <string>
@@ -22,6 +23,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "parallel_submit_context.h"
+#include "ryty_gpu/native/timeline_poll.h"
 
 namespace Vulkan {
 namespace { thread_local u64 active_submit_signal=0; }
@@ -472,6 +474,37 @@ void Scheduler::Wait(u64 tick, std::source_location loc) {
 #endif
 }
 
+namespace {
+bool SubmitPollGateEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_SUBMIT_POLL_GATE");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+} // namespace
+
+bool Scheduler::PollSubmittedCompletion(u64 tick, bool& queried) {
+    const auto result = Native::PollSubmittedCompletion(tick, queried,
+        [&] { return work_semaphore.KnownGpuTick(); },
+        [&] { return submitted_tick.load(std::memory_order_acquire); },
+        [&] { work_semaphore.Refresh(); return work_semaphore.KnownGpuTick(); });
+#ifndef NDEBUG
+    using Native::TimelinePollResult;
+    if (result == TimelinePollResult::NotYetSubmitted) timeline_unsubmitted.fetch_add(1, std::memory_order_relaxed);
+    else if (result == TimelinePollResult::CachedComplete) timeline_cached.fetch_add(1, std::memory_order_relaxed);
+    else if (result == TimelinePollResult::QueriedComplete ||
+             result == TimelinePollResult::QueriedPending) timeline_queries.fetch_add(1, std::memory_order_relaxed);
+#endif
+    return Native::CompletionObserved(result);
+}
+
+bool Scheduler::IsFreeForGpuFeed(u64 tick) noexcept {
+    if (!ring || !SubmitPollGateEnabled()) return IsFree(tick);
+    bool queried = false;
+    return PollSubmittedCompletion(tick, queried);
+}
+
 void Scheduler::PopPendingOperations() {
     std::unique_lock lk(pending_ops_mutex);
     // PERF-045: called before every draw; reading the timeline semaphore is a driver call, so
@@ -479,6 +512,18 @@ void Scheduler::PopPendingOperations() {
     // -DisablePerf 57 reads it every time.
     static const bool skip_idle_refresh = Common::PerfFeatureEnabled(57);
     if (skip_idle_refresh && pending_ops.empty()) {
+        return;
+    }
+    if (skip_idle_refresh && ring && SubmitPollGateEnabled()) {
+        // PERF-SGT-914: the FIFO head cannot complete before actual submission.
+        // Drain confirmed completions in order; at most one driver query per
+        // call, and none for a head waiting on the CPU-side command thread.
+        bool queried = false;
+        while (!pending_ops.empty() &&
+               PollSubmittedCompletion(pending_ops.front().gpu_tick, queried)) {
+            pending_ops.front().callback();
+            pending_ops.pop();
+        }
         return;
     }
     work_semaphore.Refresh();
@@ -726,6 +771,14 @@ void Scheduler::PerfMonitorThread(std::stop_token stoken) {
             LOG_WARNING(Render_Vulkan, "Frontend work in {:.1f} s: {}",
                         std::chrono::duration<double>(now - window_start).count(),
                         Common::TakeWorkCounters());
+            const auto unsubmitted = timeline_unsubmitted.exchange(0, std::memory_order_relaxed);
+            const auto cached = timeline_cached.exchange(0, std::memory_order_relaxed);
+            const auto queries = timeline_queries.exchange(0, std::memory_order_relaxed);
+            if (unsubmitted || cached || queries) {
+                LOG_INFO(Render_Vulkan,
+                         "PERF-SGT-914: timeline polls: {} unsubmitted skips, {} cached completions, {} driver queries",
+                         unsubmitted, cached, queries);
+            }
         }
         // DIAG-103: the GPU busy with nothing new submitted for 10 s: the GPU (or a wait on it) is
         // stuck; once per run, every thread's stack goes to user\log\gpu-stuck-stacks.txt.

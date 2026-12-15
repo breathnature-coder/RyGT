@@ -412,6 +412,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_GPU_WAIT_LIMIT|int|Frame pacing & present|10|seconds; 0 = never|After a GPU reset, closes the game (device lost) when a wait for GPU work has not finished in this many seconds, instead of hanging.",
     "RYGTSW1|SHADGT_FAST_FLIPS|flag|Frame pacing & present|launcher's fast_flips option, else on in native mode without FSR frame generation|1 = on, any other non-empty value = off|Frames flip as soon as they are ready between vblanks instead of on the vblank. Overrides the launcher option.",
     "RYGTSW1|SHADGT_FEED_GPU|flag|Frame pacing & present|on|0 = off|Submits the command list early when the GPU is idle so it is never starved. 0 turns it off.",
+    "RYGTSW1|SHADGT_NATIVE_SUBMIT_POLL_GATE|flag|Frame pacing & present|on|1 = on, 0 = off|Skip opportunistic timeline queries for unsent work; never skip explicit GPU waits (PERF-SGT-914).",
     "RYGTSW1|SHADGT_FEED_GPU_MIN|int|Frame pacing & present|32|commands, >= 1|Minimum commands in a list before SHADGT_FEED_GPU submits it early to an idle GPU.",
     "RYGTSW1|SHADGT_FG_LOW_FPS_PACING|flag|Frame pacing & present|off|exactly 1 = on; only for the known bundled SDK DLL (size and hash checked)|Diagnostic workaround: patches the frame-generation SDK's 100 ms pacing-history timeout used at low frame rates.",
     "RYGTSW1|SHADGT_HDR_MOUNTED_METADATA|flag|Frame pacing & present|on|0 = off|Reads HDR metadata from the mounted game and update folders when the runtime's app0 has no param.sfo.",
