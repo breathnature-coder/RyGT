@@ -2,7 +2,7 @@
 name: PS4 Pro renderer validation
 on:
   push:
-    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci, perf/ps4pro-native-60fps-phase6-ci, perf/ps4pro-native-60fps-phase7-ci, perf/ps4pro-native-60fps-phase8-ci, perf/ps4pro-native-60fps-phase9-ci, perf/ps4pro-native-60fps-phase10-ci, perf/ps4pro-native-60fps-phase11-ci, perf/ps4pro-native-60fps-phase12-ci, perf/ps4pro-native-60fps-phase13-ci, perf/ps4pro-native-60fps-phase14-ci]
+    branches: [perf/ps4pro-native-60fps, perf/ps4pro-native-60fps-phase4-ci, perf/ps4pro-native-60fps-phase5-ci, perf/ps4pro-native-60fps-phase6-ci, perf/ps4pro-native-60fps-phase7-ci, perf/ps4pro-native-60fps-phase8-ci, perf/ps4pro-native-60fps-phase9-ci, perf/ps4pro-native-60fps-phase10-ci, perf/ps4pro-native-60fps-phase11-ci, perf/ps4pro-native-60fps-phase12-ci, perf/ps4pro-native-60fps-phase13-ci, perf/ps4pro-native-60fps-phase14-ci, perf/ps4pro-native-60fps-phase15-ci]
   workflow_dispatch:
 permissions:
   contents: read
@@ -118,6 +118,13 @@ jobs:
           g++ -O1 -g -std=c++20 -fsanitize=address,undefined -fno-omit-frame-pointer \
               -I renderer renderer/ryty_gpu/tests/descriptor_bind_run_test.cpp -o /tmp/descriptor_bind_run_san
           /tmp/descriptor_bind_run_san
+          # PERF-SGT-917: direct depth/color copy admission and complete payload.
+          g++ -O3 -std=c++20 -Wall -Wextra -Werror -I renderer \
+              renderer/ryty_gpu/tests/depth_twin_direct_copy_test.cpp -o /tmp/depth_twin_direct_copy_test
+          /tmp/depth_twin_direct_copy_test
+          g++ -O1 -g -std=c++20 -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -I renderer renderer/ryty_gpu/tests/depth_twin_direct_copy_test.cpp -o /tmp/depth_twin_direct_copy_san
+          /tmp/depth_twin_direct_copy_san
   windows-renderer:
     needs: host-test
     runs-on: windows-2022

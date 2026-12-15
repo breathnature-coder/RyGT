@@ -475,6 +475,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_NATIVE_DEPTH_STAND_IN|flag|Rendering workarounds|on|0 = off|Missing shadow-map textures get a 1x1 far-depth stand-in instead of null (fixes too-dark ground). 0 = null.",
     "RYGTSW1|SHADGT_NATIVE_DEPTH_TEXTURES|flag|Rendering workarounds|on|0 = off|Shadow textures sampled as depth read the drawn depth target, not memory (FIX-206, fixes missing GT7 shadows). 0 turns it off.",
     "RYGTSW1|SHADGT_NATIVE_DEPTH_TWINS|flag|Rendering workarounds|on|0 = off|Keeps colour and depth images of the same memory in sync (GT7 shadow-map flicker at Alsace). 0 turns it off.",
+    "RYGTSW1|SHADGT_NATIVE_DEPTH_TWIN_DIRECT|flag|Rendering workarounds|on when supported|0 = staged copy|Uses Maintenance8 to copy matched native depth and color images without an intermediate buffer (PERF-SGT-917).",
     "RYGTSW1|SHADGT_NATIVE_FILL_FORGETS_HASH|flag|Rendering workarounds|on|0 = off|A GPU fill over a texture forgets its hash so later CPU writes upload (FIX-GT7-059, fixes black menu after a race). 0 turns it off.",
     "RYGTSW1|SHADGT_NATIVE_FILL_NEW_TARGETS|flag|Rendering workarounds|on|0 = off|Remembers pattern fills of guest memory so new targets there start with the fill. 0 turns it off.",
     "RYGTSW1|SHADGT_NATIVE_GT7_FILLS|flag|Rendering workarounds|on|0 = off|Handles GT7's fill shader like GT Sport's (headlight shadow maps cleared, FIX-GT7-031). 0 = as before.",

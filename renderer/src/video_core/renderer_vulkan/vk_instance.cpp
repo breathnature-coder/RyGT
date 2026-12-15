@@ -326,7 +326,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderObjectFeaturesEXT,
         vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
         vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
-        vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT>();
+        vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT,
+        vk::PhysicalDeviceMaintenance8FeaturesKHR>();
     features = feature_chain.get().features;
     struct Maintenance11Features {
         VkStructureType sType;
@@ -433,7 +434,9 @@ bool Instance::CreateDevice() {
 
     // Optional
     maintenance_5 = add_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
-    maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+    // PERF-SGT-917: extension enumeration alone is not proof the feature is enabled.
+    maintenance_8 = feature_chain.get<vk::PhysicalDeviceMaintenance8FeaturesKHR>().maintenance8 &&
+                    add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     // PERF-210 (SHADGT_ANTI_LAG=1): AMD Anti-Lag, see AntiLagUpdate.
     if (const char* env = std::getenv("SHADGT_ANTI_LAG"); env && env[0] == '1') {
         const auto chain = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,

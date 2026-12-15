@@ -28,6 +28,7 @@
 #include "ryty_gpu/native/attachment_alias.h"
 #include "ryty_gpu/native/attachment_feedback.h"
 #include "ryty_gpu/native/depth_snapshot_copies.h"
+#include "ryty_gpu/native/depth_twin_direct_copy.h"
 #include "ryty_gpu/native/prepared_index_bounds.h"
 #include "ryty_gpu/native/prepared_direct_absent.h"
 #include "ryty_gpu/native/per_draw_stage_proof.h"
@@ -17038,8 +17039,8 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     // through an R16 storage image, then draws a few tiles into it as a depth buffer and samples
     // it the next frame. The stores went into an R16 image of their own; the depth buffer, made
     // from memory (which never holds what the GPU wrote), stayed zero, so one map in two put the
-    // whole scene in shadow: the flickering dark band at Alsace. Vulkan copies no colour image
-    // into a depth one, so the picture goes through a buffer.
+    // whole scene in shadow: the flickering dark band at Alsace. PERF-SGT-917: Maintenance8
+    // permits a direct bitwise copy of compatible depth and color formats, avoiding staging.
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_NATIVE_DEPTH_TWINS");
         return !(env && env[0] == '0');
@@ -17076,29 +17077,58 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
         return e.info.props.is_depth ? vk::ImageAspectFlagBits::eDepth
                                      : vk::ImageAspectFlagBits::eColor;
     };
+    const Native::DepthTwinExtent extent{info.size.width, info.size.height, mips, layers};
+    const auto copy_shape = [](const Native::ImageEntry& e) {
+        const auto& d = e.image->Desc();
+        return Native::DepthTwinImage<vk::Format>{
+            static_cast<vk::Format>(d.format), {d.width, d.height, d.mips, d.layers},
+            d.depth, d.samples, d.dim == Native::Rhi::ImageDim::D2,
+            e.info.props.is_depth, e.info.props.has_stencil,
+            bool(d.usage & Native::Rhi::ImageUsageTransferSrc),
+            bool(d.usage & Native::Rhi::ImageUsageTransferDst)};
+    };
+    static const bool direct_on = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_DEPTH_TWIN_DIRECT");
+        return !(env && env[0] == '0');
+    }();
+    const bool direct = Native::CanDirectDepthTwinCopy(
+        direct_on, r.instance.IsMaintenance8Supported(),
+        twin->image->NativeHandle() != entry.image->NativeHandle(),
+        copy_shape(*twin), copy_shape(entry), extent, info.num_bits);
+
     boost::container::small_vector<vk::BufferImageCopy, 16> from, into;
+    boost::container::small_vector<vk::ImageCopy, 16> regions;
     u64 offset = 0;
-    for (u32 m = 0; m < mips; ++m) {
-        const u32 width = std::max(info.size.width >> m, 1u);
-        const u32 height = std::max(info.size.height >> m, 1u);
-        vk::BufferImageCopy copy{
-            .bufferOffset = offset,
-            .imageSubresource{.mipLevel = m, .baseArrayLayer = 0, .layerCount = layers},
-            .imageExtent = {width, height, 1},
-        };
-        copy.imageSubresource.aspectMask = aspect(*twin);
-        from.push_back(copy);
-        copy.imageSubresource.aspectMask = aspect(entry);
-        into.push_back(copy);
-        offset += u64(width) * height * layers * texel;
-    }
-    auto staging = device->CreateBuffer({.size = offset,
-                                         .usage = Native::Rhi::BufferUsageTransferSrc |
-                                                  Native::Rhi::BufferUsageTransferDst,
-                                         .memory = Native::Rhi::MemoryKind::DeviceLocal,
-                                         .name = "native depth twin copy"});
-    if (!staging) {
-        return;
+    Native::ForEachDepthTwinMip(extent, [&](u32 m, u32 width, u32 height, u32 layer_count) {
+        if (direct) {
+            regions.push_back(vk::ImageCopy{
+                .srcSubresource{aspect(*twin), m, 0, layer_count},
+                .dstSubresource{aspect(entry), m, 0, layer_count},
+                .extent{width, height, 1}});
+        } else {
+            // Depth buffer-image regions require four-byte-aligned buffer offsets.
+            // Both sides use the same padded offsets, including small D16 mips.
+            offset = Native::DepthTwinStagedOffset(offset);
+            vk::BufferImageCopy copy{
+                .bufferOffset = offset,
+                .imageSubresource{.mipLevel = m, .baseArrayLayer = 0, .layerCount = layer_count},
+                .imageExtent = {width, height, 1},
+            };
+            copy.imageSubresource.aspectMask = aspect(*twin);
+            from.push_back(copy);
+            copy.imageSubresource.aspectMask = aspect(entry);
+            into.push_back(copy);
+            offset += u64(width) * height * layer_count * texel;
+        }
+    });
+    std::unique_ptr<Native::Rhi::Buffer> staging;
+    if (!direct) {
+        staging = device->CreateBuffer({.size = offset,
+                                        .usage = Native::Rhi::BufferUsageTransferSrc |
+                                                 Native::Rhi::BufferUsageTransferDst,
+                                        .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                        .name = "native depth twin copy"});
+        if (!staging) return;
     }
     Stream& s = Begin();
     ApplyRewrite(*twin);
@@ -17107,14 +17137,23 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     const std::array<const Native::ImageEntry*, 2> both{&entry, twin};
     PrepareImages(std::span<const Native::ImageEntry* const>{both});
     GlobalBarrier(); // the twin's picture is written
-    const vk::Buffer buffer{Handle<VkBuffer_T>(staging->NativeHandle())};
-    s.cmd.copyImageToBuffer(vk::Image{Handle<VkImage_T>(twin->image->NativeHandle())},
-                            vk::ImageLayout::eGeneral, buffer, from);
-    GlobalBarrier();
-    s.cmd.copyBufferToImage(buffer, vk::Image{Handle<VkImage_T>(entry.image->NativeHandle())},
-                            vk::ImageLayout::eGeneral, into);
-    s.keep.push_back(std::move(staging)); // freed once the GPU ran this list
-    s.written.push_back(&entry);          // read after the next barrier
+    const vk::Image src{Handle<VkImage_T>(twin->image->NativeHandle())};
+    const vk::Image dst{Handle<VkImage_T>(entry.image->NativeHandle())};
+    if (direct) {
+        // Identical complete subresources, one copy command and no intermediate
+        // allocation or mid-copy full barrier. The ring owns its region data.
+        s.cmd.copyImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, regions);
+        NATIVE_DIAGNOSTIC(++stats.depth_twin_direct);
+        NATIVE_DIAGNOSTIC(stats.depth_twin_payload_avoided += Native::DepthTwinPayloadBytes(extent, texel));
+    } else {
+        const vk::Buffer buffer{Handle<VkBuffer_T>(staging->NativeHandle())};
+        s.cmd.copyImageToBuffer(src, vk::ImageLayout::eGeneral, buffer, from);
+        GlobalBarrier();
+        s.cmd.copyBufferToImage(buffer, dst, vk::ImageLayout::eGeneral, into);
+        s.keep.push_back(std::move(staging)); // freed once the GPU ran this list
+        NATIVE_DIAGNOSTIC(++stats.depth_twin_staged);
+    }
+    s.written.push_back(&entry); // read after the next barrier
     ++s.commands;
     WrittenSubresources(&entry, version, nullptr);
     static std::atomic<u32> logged{};
@@ -29429,6 +29468,11 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
                  stats.global_barriers_reused, stats.source_copy_regions, stats.source_copy_commands);
     }
     stats.global_barriers_reused = stats.source_copy_regions = stats.source_copy_commands = 0;
+    if (stats.depth_twin_direct || stats.depth_twin_staged) {
+        LOG_INFO(Render_Vulkan, "PERF-SGT-917: {} direct depth twin copies, {} staged, {} intermediate copy payload bytes avoided",
+                 stats.depth_twin_direct, stats.depth_twin_staged, stats.depth_twin_payload_avoided);
+    }
+    stats.depth_twin_direct = stats.depth_twin_staged = stats.depth_twin_payload_avoided = 0;
     stats.region_refresh_pages = stats.region_refresh_ns = 0;
     stats.guest_buffer_calls = stats.guest_buffer_ns = 0;
     stats.mirror_binds = stats.mirrors_made = stats.mirror_made_bytes = stats.mirrors_dropped = 0;
