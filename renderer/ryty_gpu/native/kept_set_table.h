@@ -43,7 +43,11 @@ public:
     }
 
     void Insert(std::uint64_t key, std::uint64_t check, std::uint64_t layout, Set set) {
-        // PERF-SGT-906: leave extra headroom for a locally repaired probe chain.\n        // The initial 50% candidate was slightly slower at 8,000 live entries.\n        // 7/16 avoids that near-half-full case without growing past the former\n        // table's churn-expanded capacity in the measured workloads.\n        if (count + 1 > slots.size() / 2 - slots.size() / 16) {
+        // PERF-SGT-906: leave extra headroom for a locally repaired probe chain.
+        // The initial 50% candidate was slightly slower at 8,000 live entries.
+        // 7/16 avoids that near-half-full case without growing past the former
+        // table's churn-expanded capacity in the measured workloads.
+        if (count + 1 > slots.size() / 2 - slots.size() / 16) {
             Rebuild(slots.size() * 2);
         }
         const std::size_t mask = slots.size() - 1;
