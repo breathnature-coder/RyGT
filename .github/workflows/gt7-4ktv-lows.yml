@@ -20,25 +20,18 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Get the standalone PresentMon console and licence files
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Wrong checkout' }
-          $release = gh api repos/GameTechDev/PresentMon/releases/tags/v2.6.1 | ConvertFrom-Json
-          $release.assets | Select-Object name,digest
+          # FIX-GT7-927: freeze GitHub's verified v2.6.1 x64 asset digest.
           $name = 'PresentMon-2.6.1-x64.exe'
-          $assets = @($release.assets | Where-Object name -ceq $name)
-          if ($assets.Count -ne 1 -or $assets[0].digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
-              throw 'Missing official x64 asset or GitHub digest'
-          }
+          $hash = '809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a'
           $dir = 'dist/GT7-Lows'
           New-Item -ItemType Directory -Force $dir | Out-Null
           function Get-Verified([string]$url, [string]$file, [string]$expected) {
               Invoke-WebRequest -Uri $url -OutFile "$dir/$file" -MaximumRetryCount 2
               if ((Get-FileHash -Algorithm SHA256 "$dir/$file").Hash -ne $expected) { throw "Invalid digest for $file" }
           }
-          $hash = $assets[0].digest.Substring(7)
           Get-Verified "https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/$name" $name $hash
           $raw = 'https://raw.githubusercontent.com/GameTechDev/PresentMon/95d0312ab564d89f4b98278a3501ba347259f6cb'
           Get-Verified "$raw/LICENSE.txt" 'PresentMon-LICENSE.txt' '4c949341b1893c8c6ad82f7fb4eedf622cd1fd9c22a9af8f19b2dac19d1947b6'
@@ -49,13 +42,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $csc = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
           $src = @('/nologo','/optimize+','/codepage:65001','/platform:x64','/r:System.Web.Extensions.dll','Pinned.cs','GT7Lows.cs','FrameStats.cs')
-          & $csc @src /main:Checks /out:Checks.exe Checks.cs
+          # FIX-GT7-927: csc 4 starts a new assembly on /out after a source.
+          & $csc /out:Checks.exe /main:Checks @src Checks.cs
           if ($LASTEXITCODE) { throw 'Failed to compile checks' }
           & ./Checks.exe
           if ($LASTEXITCODE) { throw 'Checks failed' }
-          & $csc @src /out:dist/GT7-Lows/GT7-Lows.exe
+          & $csc /out:dist/GT7-Lows/GT7-Lows.exe @src
           if ($LASTEXITCODE) { throw 'Failed to compile tool' }
           $dir = 'dist/GT7-Lows'
+          & "$dir/PresentMon-2.6.1-x64.exe" --process_id $PID --session_name GT7Checks_${{ github.run_id }} --timed 2 --terminate_after_timed --no_track_input --no_console_stats --output_file check.csv
+          if ($LASTEXITCODE) { throw 'PresentMon timed Windows trace failed' }
           Copy-Item README.md,../../LICENSE $dir
           Copy-Item *.cs -Destination (New-Item -ItemType Directory "$dir/src")
           $env:GITHUB_SHA | Set-Content "$dir/COMMIT.txt" -Encoding ascii
