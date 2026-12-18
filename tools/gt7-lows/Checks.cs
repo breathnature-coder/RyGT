@@ -35,9 +35,30 @@ class Checks
         Require(GT7Lows.SettingsLabel("{\"GPU\":{\"race_fps_lock\":60,\"ps4_pro_mode\":\"4k\"}}") == "4k_60_noConfiguredFG");
         Require(GT7Lows.SettingsLabel("{\"GPU\":{\"race_fps_lock\":60,\"ps4_pro_mode\":\"full\",\"dlssg_enabled\":true}}") == "full_60_fg");
         Require(GT7Lows.SettingsLabel("{}") == "unknown");
+        // FIX-GT7-928: do not claim a standard preset when reading Custom or legacy data.
+        Require(GT7Lows.SettingsLabel("{\"GPU\":{\"race_fps_lock\":60}}") == "missing_60_noConfiguredFG");
+        foreach (var mode in new [] {"off", "1080p", "4k", "full"})
+            Require(GT7Lows.SettingsLabel("{\"GPU\":{\"ps4_pro_mode\":\"" + mode + "\"}}").StartsWith(mode + "_"));
+        Require(GT7Lows.SettingsLabel("{\"GPU\":{\"ps4_pro_mode\":\"custom\",\"ps4_pro_lod\":true,\"ps4_pro_checkerboard\":true}}").StartsWith("custom_4k_lod_"));
+        Require(GT7Lows.SettingsLabel("{\"GPU\":{\"ps4_pro_mode\":\"custom\"}}").StartsWith("custom_noCB_"));
+        Require(GT7Lows.SettingsLabel("{\"GPU\":{\"ps4_pro_mode\":\"=wrong\"}}").StartsWith("unrecognized_"));
         var args = GT7Lows.Arguments(77, "test", "A B.csv");
         Require(args.Contains("--process_id 77 ") && args.Contains("--no_track_input ") &&
             args.Contains("--timed 30 ") && !args.Contains("--restart_as_admin"));
+        // Replay the failed session and inspect launch requests without invoking UAC on CI.
+        const string denied = "warning: PresentMon requires elevated privilege\r\nerror: failed to start trace session: access denied.\r\n";
+        Require(GT7Lows.NeedsConsent(6, denied, false));
+        Require(!GT7Lows.NeedsConsent(6, denied, true));
+        Require(!GT7Lows.NeedsConsent(0, denied, false));
+        Require(!GT7Lows.NeedsConsent(5, denied, false));
+        Require(!GT7Lows.NeedsConsent(6, "error: failed to start trace session: file not found.", false));
+        Require(!GT7Lows.NeedsConsent(6, "warning: PresentMon requires elevated privilege", false));
+        var normal = GT7Lows.Monitor(args, false);
+        var retry = GT7Lows.Monitor(args, true);
+        Require(!normal.UseShellExecute && normal.RedirectStandardError && normal.Verb == "");
+        Require(retry.UseShellExecute && !retry.RedirectStandardError && retry.Verb == "runas");
+        Require(normal.FileName == retry.FileName && Path.GetFileName(retry.FileName) == "PresentMon-2.6.1-x64.exe");
+        Require(normal.Arguments == retry.Arguments && retry.Arguments.Contains("--process_id 77 "));
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
         try {
             var csv = Path.Combine(dir.FullName, "test.csv");

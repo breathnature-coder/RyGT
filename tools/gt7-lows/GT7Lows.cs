@@ -2,6 +2,7 @@
 // DIAG-GT7-926. No renderer modifications. Launch with per-process options only.
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -53,12 +54,17 @@ internal static class GT7Lows
                 throw new InvalidOperationException("启动器高级选项可能覆盖本次测试，请先停用 " + name);
         }
     }
-    static void CheckSetup(Dictionary<string,string> options)
+    // FIX-GT7-928: resuming an existing game does not set or assume a profile.
+    static void CheckRelease()
     {
         if (!File.Exists(Path.Combine(Root, Launcher)))
             throw new FileNotFoundException("请将工具目录放在 RyGTLauncher.exe 旁边。");
         if (Hash(Path.Combine(Root, "libs", "libSceVideoOut.prx")) != Release)
             throw new InvalidOperationException("渲染器与 Release 64963289 不匹配。请确认已换回性能版。");
+    }
+    static void CheckSetup(Dictionary<string,string> options)
+    {
+        CheckRelease();
         var lds = Environment.GetEnvironmentVariable("SHADGT_TESS_LDS_EMULATION");
         if ((!string.IsNullOrEmpty(lds) && lds != "0") ||
             Environment.GetEnvironmentVariable("SHADGT_NATIVE") == "0")
@@ -73,8 +79,17 @@ internal static class GT7Lows
         var gpu = data != null && data.TryGetValue("GPU", out item) ? item as Dictionary<string, object> : null;
         if (gpu == null) return "unknown";
         Func<string,object> get = key => { object v; return gpu.TryGetValue(key, out v) ? v : null; };
+        // FIX-GT7-928: preserve the launcher's preset and all six Custom switches.
         var mode = get("ps4_pro_mode") as string;
-        if (mode != "4k" && mode != "full") mode = "other";
+        if (string.IsNullOrEmpty(mode)) mode = "missing";
+        else if (mode == "custom")
+        {
+            mode += object.Equals(get("ps4_pro_checkerboard"), true) ? "_4k" : "_noCB";
+            foreach (string effect in new [] {"lod", "blur", "replays60", "replay_blur", "garage60"})
+                if (object.Equals(get("ps4_pro_" + effect), true)) mode += "_" + effect;
+        }
+        else if (mode != "4k" && mode != "full" && mode != "1080p" && mode != "off")
+            mode = "unrecognized";
         return mode + (object.Equals(get("race_fps_lock"), 60) ? "_60" : "_other") +
             ((object.Equals(get("framegen_enabled"),true) || object.Equals(get("dlssg_enabled"),true)) ?
                 "_fg" : "_noConfiguredFG");
@@ -96,29 +111,71 @@ internal static class GT7Lows
             " --hotkey CTRL+F7 --timed 30 --terminate_after_timed --terminate_on_proc_exit" +
             " --no_console_stats --no_track_input --output_file \"" + file + "\"";
     }
-    static void Capture(int pid, string arm, string settings)
+    // FIX-GT7-928: 6 can also mean a session name collision or a bad path.
+    // Only a confirmed access denial from the pinned console can request UAC.
+    internal static bool NeedsConsent(int code, string error, bool hasFile)
     {
-        var tool = Path.Combine(Home, "PresentMon-2.6.1-x64.exe");
-        if (Hash(tool) != Pinned.PresentMon)
+        return code == 6 && !hasFile &&
+            error.IndexOf("failed to start trace session: access denied", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+    internal static ProcessStartInfo Monitor(string args, bool consent)
+    {
+        return new ProcessStartInfo(Path.Combine(Home, "PresentMon-2.6.1-x64.exe"), args) {
+            WorkingDirectory = Home, UseShellExecute = consent, Verb = consent ? "runas" : "",
+            RedirectStandardError = !consent
+        };
+    }
+    static int RunMonitor(ProcessStartInfo info, out string error)
+    {
+        error = "";
+        if (Hash(info.FileName) != Pinned.PresentMon)
             throw new InvalidDataException("PresentMon 校验失败。");
-        string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + pid;
-        var folder = Path.Combine(Home, "results", arm + "-" + stamp);
-        Directory.CreateDirectory(folder);
-        var start = new ProcessStartInfo(tool, Arguments(pid, Guid.NewGuid().ToString("N"),
-            Path.Combine(folder, "raw.csv"))) { WorkingDirectory = Home, UseShellExecute = false };
-        Console.WriteLine("配置标签 {0}。请确认关闭内外插帧，设置比赛 60 帧。", settings);
-        Console.WriteLine("预热一圈后，在看台前按一次 Ctrl+F7，继续驾驶 30 秒，中途不要切换窗口。");
-        int rc;
-        using (var p = Process.Start(start)) { p.WaitForExit(); rc = p.ExitCode; }
-        if (rc == 6 && !Directory.GetFiles(folder, "raw*.csv").Any())
+        try
         {
-            Console.WriteLine("采样会话未启动。如上方提示访问被拒绝，按 Y 仅允许 PresentMon 请求 Windows 授权，其他键退出。");
-            if (Console.ReadKey(true).Key == ConsoleKey.Y)
+            using (var p = Process.Start(info))
             {
-                start.Arguments += " --restart_as_admin";
-                using (var p = Process.Start(start)) { p.WaitForExit(); rc = p.ExitCode; }
+                if (p == null) throw new InvalidOperationException("Windows 未返回采样进程，请确认权限。");
+                if (!p.WaitForExit(1200))
+                    Console.WriteLine("PresentMon 正在运行。预热后在看台前只按一次 Ctrl+F7，继续驾驶 32 秒。");
+                if (info.RedirectStandardError) error = p.StandardError.ReadToEnd();
+                p.WaitForExit();
+                return p.ExitCode;
             }
         }
+        catch (Win32Exception e)
+        {
+            if (e.NativeErrorCode == 1223)
+                throw new InvalidOperationException("本次 Windows 授权已取消。游戏不受影响，需要补采时重新打开工具按 R。");
+            throw;
+        }
+    }
+    static void Capture(Process game, string arm)
+    {
+        if (game == null || game.HasExited)
+            throw new InvalidOperationException("未检测到正在运行的 GT7，请用 A 或 B 启动。");
+        if (!string.Equals(Path.GetFullPath(Path.GetDirectoryName(game.MainModule.FileName)).TrimEnd('\\'),
+            Path.GetFullPath(Root).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("GT7 进程来自另一目录，无法对照。");
+        string settings = ReadLabel();
+        int pid = game.Id;
+        string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-" + pid;
+        var folder = Path.Combine(Home, "results", arm + "-" + stamp);
+        Directory.CreateDirectory(folder);
+        string args = Arguments(pid, Guid.NewGuid().ToString("N"), Path.Combine(folder, "raw.csv"));
+        Console.WriteLine("配置标签 {0}。请确认关闭内外插帧，设置比赛 60 帧。", settings);
+        if (!settings.StartsWith("4k_") && !settings.StartsWith("full_"))
+            Console.WriteLine("未读到标准 4K TV 或 Full 预设。请核对启动器，勿混用不同画质的样本。");
+        string error;
+        int rc = RunMonitor(Monitor(args, false), out error);
+        if (NeedsConsent(rc, error, Directory.GetFiles(folder, "raw*.csv").Any()))
+        {
+            if (game.HasExited) throw new InvalidOperationException("GT7 已退出，采样已取消。");
+            Console.WriteLine("Windows 拒绝普通采样，正在为 PresentMon 单独请求授权。请在系统弹窗中确认。");
+            rc = RunMonitor(Monitor(args, true), out error);
+        }
+        if (rc != 0 && error.Length > 0) Console.Error.WriteLine(error);
+        if (rc == 6) throw new InvalidOperationException("Windows 未能创建跟踪会话。可用 R 补采，或选 P 直接试跑。");
+        if (rc == 5) throw new InvalidOperationException("Ctrl+F7 已被占用。关闭其他采样窗口后用 R 补采。");
         if (rc != 0) throw new InvalidOperationException("PresentMon 未完成，退出码 " + rc);
         string[] raw = Directory.GetFiles(folder, "raw*.csv");
         if (raw.Length != 1)
@@ -156,16 +213,24 @@ internal static class GT7Lows
     {
         if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("请以普通用户启动，避免游戏继承管理员权限。");
-        Console.WriteLine("GT7  |  Release 64963289  |  戴通纳 30 秒对照");
+        Console.WriteLine("GT7  |  Release 64963289  |  戴通纳 30 秒对照  |  928");
         Console.WriteLine("A  基准并采样        B  双线程绘制预处理并采样");
-        Console.WriteLine("P  仅试用 B，不采样。其他键退出。普通启动器始终使用原设置。");
+        Console.WriteLine("R  补采已运行的 GT7，保留当前设置        P  仅试用 B，不采样");
+        Console.WriteLine("A、B、R 在权限不足时会请求 Windows 授权，仅限 PresentMon。其他键退出。");
         var key = Console.ReadKey(true).Key;
+        if (key == ConsoleKey.R)
+        {
+            CheckRelease();
+            Console.WriteLine("仅补采当前游戏，结果标为 R。请记下本次启动使用的组别。");
+            using (var game = Game()) Capture(game, "R");
+            return;
+        }
         if (key != ConsoleKey.A && key != ConsoleKey.B && key != ConsoleKey.P) return;
         string arm = key == ConsoleKey.A ? "A" : "B";
         var options = Profile(arm == "B");
         CheckSetup(options);
         if (Game() != null || Process.GetProcessesByName("RyGTLauncher").Length != 0)
-            throw new InvalidOperationException("请先关闭游戏和所有 RyGTLauncher 窗口。");
+            throw new InvalidOperationException("切换组别需先退出游戏和启动器。补采当前游戏请用 R。");
         var info = new ProcessStartInfo(Path.Combine(Root, Launcher), "--game gt7")
             { WorkingDirectory = Root, UseShellExecute = false };
         foreach (var entry in options) info.EnvironmentVariables[entry.Key] = entry.Value;
@@ -180,11 +245,8 @@ internal static class GT7Lows
                 using (var game = Game())
                 {
                     if (game == null) continue;
-                    if (!string.Equals(Path.GetFullPath(Path.GetDirectoryName(game.MainModule.FileName)).TrimEnd('\\'),
-                        Path.GetFullPath(Root).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("GT7 进程来自另一目录，无法对照。");
                     CheckSetup(options);
-                    Capture(game.Id, arm, ReadLabel());
+                    Capture(game, arm);
                     return;
                 }
             }
