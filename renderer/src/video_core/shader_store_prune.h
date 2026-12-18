@@ -36,7 +36,9 @@ namespace fs = std::filesystem;
 }
 
 [[nodiscard]] inline fs::file_time_type Newest(const std::vector<fs::path>& paths) {
-    fs::file_time_type newest{};
+    // FIX-SGT-927: on libstdc++ current mtimes precede the file clock epoch.
+    // Starting from zero tied those groups and sorted them by name.
+    auto newest = (fs::file_time_type::min)();
     for (const auto& path : paths) {
         std::error_code ec;
         const auto time = fs::last_write_time(path, ec);

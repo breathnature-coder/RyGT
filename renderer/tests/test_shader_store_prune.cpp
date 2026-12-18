@@ -47,6 +47,15 @@ std::set<std::string> Names(const std::vector<fs::path>& paths) {
     return names;
 }
 
+// FIX-SGT-927: both real file timestamps can be negative relative to file_clock.
+TEST(ShaderStorePrune, NewestMatchesAnExistingFileWithoutEpochBias) {
+    TempDir dir;
+    const auto file = dir.path / "test";
+    File(file);
+    const auto actual = fs::last_write_time(file);
+    EXPECT_EQ(Prune::Newest({dir.path / "absent", file}), actual);
+}
+
 TEST(ShaderStorePrune, KeepsTheCurrentAndTheNewestOther) {
     TempDir dir;
     const auto current = Store(dir.path, "CUSA24769-direct-sets.v2", 300min); // oldest, but in use
