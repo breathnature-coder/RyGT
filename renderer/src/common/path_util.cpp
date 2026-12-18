@@ -154,8 +154,9 @@ static auto UserPaths = [] {
     create_path(PathType::CustomTrophy, user_dir / CUSTOM_TROPHY);
     create_path(PathType::CustomConfigs, user_dir / CUSTOM_CONFIGS);
 #ifdef RYTY_GPU
-    // RyGT keeps the shaders in plain sight: <RyGT folder>\shaders, beside user.
-    create_path(PathType::CacheDir, user_dir.parent_path() / "shaders");
+    // FIX-SGT-924: keep the test renderer's packed stores and pruning away from the
+    // December 3 / phase-21 loose files. Keep the same parent for game detection.
+    create_path(PathType::CacheDir, user_dir.parent_path() / "shaders-4ktv");
 #else
     create_path(PathType::CacheDir, user_dir / CACHE_DIR);
 #endif

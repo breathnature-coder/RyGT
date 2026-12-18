@@ -58,6 +58,11 @@ jobs:
           }
           New-Item -ItemType Directory -Force artifacts/ps4pro | Out-Null
           Copy-Item $renderer artifacts/ps4pro/libSceVideoOut.prx
+          # FIX-SGT-924: ship the cold-cache warning and rollback steps with the binary.
+          Copy-Item docs/gt7-4ktv-test.md artifacts/ps4pro/README.md
+          if (-not (Select-String -SimpleMatch 'user_dir.parent_path() / "shaders-4ktv"' -Quiet -Path renderer/src/common/path_util.cpp)) {
+              throw 'Missing isolated cache path'
+          }
           $hash = (Get-FileHash $renderer -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  libSceVideoOut.prx" | Set-Content artifacts/ps4pro/SHA256SUMS.txt
           @{
