@@ -1,0 +1,72 @@
+# DIAG-GT7-926: build the external Windows A/B helper only. No PRX or game files.
+name: GT7 Release low frame A-B
+on:
+  push:
+    branches: [perf/gt7-ps4pro-4ktv-lows]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: tools/gt7-lows
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Get the standalone PresentMon console and licence files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Wrong checkout' }
+          $release = gh api repos/GameTechDev/PresentMon/releases/tags/v2.6.1 | ConvertFrom-Json
+          $release.assets | Select-Object name,digest
+          $name = 'PresentMon-2.6.1-x64.exe'
+          $assets = @($release.assets | Where-Object name -ceq $name)
+          if ($assets.Count -ne 1 -or $assets[0].digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
+              throw 'Missing official x64 asset or GitHub digest'
+          }
+          $dir = 'dist/GT7-Lows'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          function Get-Verified([string]$url, [string]$file, [string]$expected) {
+              Invoke-WebRequest -Uri $url -OutFile "$dir/$file" -MaximumRetryCount 2
+              if ((Get-FileHash -Algorithm SHA256 "$dir/$file").Hash -ne $expected) { throw "Invalid digest for $file" }
+          }
+          $hash = $assets[0].digest.Substring(7)
+          Get-Verified "https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/$name" $name $hash
+          $raw = 'https://raw.githubusercontent.com/GameTechDev/PresentMon/95d0312ab564d89f4b98278a3501ba347259f6cb'
+          Get-Verified "$raw/LICENSE.txt" 'PresentMon-LICENSE.txt' '4c949341b1893c8c6ad82f7fb4eedf622cd1fd9c22a9af8f19b2dac19d1947b6'
+          Get-Verified "$raw/THIRD_PARTY.txt" 'PresentMon-THIRD_PARTY.txt' 'e039937f1a2fc2eb8f24a25b4229551a5a8056026d2da878507e20269eb56267'
+          ('static class Pinned { internal const string PresentMon = "' + $hash + '"; }') | Set-Content Pinned.cs -Encoding ascii
+      - name: Compile and test on Windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $csc = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+          $src = @('/nologo','/optimize+','/codepage:65001','/platform:x64','/r:System.Web.Extensions.dll','Pinned.cs','GT7Lows.cs','FrameStats.cs')
+          & $csc @src /main:Checks /out:Checks.exe Checks.cs
+          if ($LASTEXITCODE) { throw 'Failed to compile checks' }
+          & ./Checks.exe
+          if ($LASTEXITCODE) { throw 'Checks failed' }
+          & $csc @src /out:dist/GT7-Lows/GT7-Lows.exe
+          if ($LASTEXITCODE) { throw 'Failed to compile tool' }
+          $dir = 'dist/GT7-Lows'
+          Copy-Item README.md,../../LICENSE $dir
+          Copy-Item *.cs -Destination (New-Item -ItemType Directory "$dir/src")
+          $env:GITHUB_SHA | Set-Content "$dir/COMMIT.txt" -Encoding ascii
+          Get-ChildItem "$dir/*.exe" | ForEach-Object {
+              $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+          } | Tee-Object -Variable hashes
+          $hashes | Set-Content "$dir/SHA256SUMS.txt" -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: GT7-Lows-${{ github.sha }}
+          path: tools/gt7-lows/dist/
+          if-no-files-found: error
+          retention-days: 30
