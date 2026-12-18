@@ -2,9 +2,27 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 
 namespace Vulkan {
+// FIX-GT7-925: the shader and the FIX-229 guard must agree even if the launcher
+// omits the override. PERF-SGT-459 made missing and empty values mean off.
+// Keep the shader's first-character rule, including blocking unknown nonzero modes.
+constexpr std::uint32_t TessLdsModeFromSetting(const char* value) {
+    return value && *value ? static_cast<std::uint32_t>(value[0] - '0') : 0u;
+}
+
+inline std::uint32_t ConfiguredTessLdsMode() {
+    static const auto mode = TessLdsModeFromSetting(std::getenv("SHADGT_TESS_LDS_EMULATION"));
+    return mode;
+}
+
+// Only after the existing native renderer and preparation opt-in checks.
+constexpr bool TessLdsBlocksPreparation(std::uint32_t mode, const char* force) {
+    return mode != 0 && !(force && force[0] == '1');
+}
+
 struct TessLdsLayout { std::uint64_t size, written; };
 // Reader mode 1 starts at a group boundary; mode 2 starts at its own patch.
 // Bound every reader to one group and reserve its full reachable tail.

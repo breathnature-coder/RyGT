@@ -18,7 +18,7 @@ struct TitleDefaults {
     // on with the native renderer (PERF-316). GT7: off (FIX-229).
     bool prepared_draws;
     // FIX-229 (GT7): prepared draws are refused while the hull-shader LDS emulation is on
-    // (FIX-227, on by default) unless SHADGT_NATIVE_PREPARE_FORCE=1: with eight prepare workers
+    // (FIX-227, off by default since PERF-SGT-459) unless SHADGT_NATIVE_PREPARE_FORCE=1: with eight prepare workers
     // two of three Alsace runs lost the GPU device.
     bool prepared_draws_refused_with_lds;
     // SHADGT_NATIVE_CHUNK_MB: the recorder's upload chunk. GT Sport: 64 MB (PERF-GTS-407).

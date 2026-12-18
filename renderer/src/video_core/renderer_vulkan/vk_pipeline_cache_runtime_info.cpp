@@ -17,10 +17,7 @@ u32 TessLdsEmulation(const AmdGpu::Regs& regs) {
     // the replay's opening close-ups showed no black patches. The depth pyramid those hull
     // shaders cull against has been corrected since FIX-227 (FIX-226, FIX-228, FIX-GT7-028).
     // SHADGT_TESS_LDS_EMULATION=2 turns it on, on any GPU.
-    static const u32 mode = [] {
-        const char* env = std::getenv("SHADGT_TESS_LDS_EMULATION");
-        return env && *env ? u32(env[0] - '0') : 0u;
-    }();
+    const u32 mode = ConfiguredTessLdsMode(); // FIX-GT7-925: shared with the preparation guard.
     if (mode == 0 || !regs.stage_enable.hs_en || regs.ls_hs_config.hs_input_control_points == 0 ||
         regs.ls_hs_config.num_patches <= 1) return 0;
     const auto [top, bottom] = regs.AaSampleMask();
