@@ -380,7 +380,13 @@ bool NativeRenderer::GpuTimeOn() {
 }
 
 void NativeRenderer::GpuTimeBegin(Stream& s) {
-    if (!GpuTimeOn() || s.wrapped_list) {
+    // DIAG-SGT-925: use one pair of GPU timestamps per measured main list.
+#if defined(RYTY_DIAG) && !defined(NDEBUG)
+    const bool timed = RyDiag::TrackMode() ? RyDiag::TrackActive() : GpuTimeOn();
+#else
+    const bool timed = GpuTimeOn();
+#endif
+    if (!timed || s.wrapped_list) {
         return;
     }
     vk::QueryPool pool{};
@@ -406,7 +412,11 @@ void NativeRenderer::GpuTimeBegin(Stream& s) {
     const auto& registry_stats = registry->GetStats();
     timing->uploads_at = registry_stats.uploads.load(std::memory_order_relaxed);
     timing->upload_bytes_at = registry_stats.upload_bytes.load(std::memory_order_relaxed);
+#if defined(RYTY_DIAG) && !defined(NDEBUG)
+    s.cmd.resetQueryPool(pool, 0, RyDiag::TrackMode() ? 2u : GpuTimeQueries);
+#else
     s.cmd.resetQueryPool(pool, 0, GpuTimeQueries);
+#endif
     s.cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, timing->used++);
     s.gpu_timing = std::move(timing);
 }
@@ -471,6 +481,16 @@ void NativeRenderer::GpuTimeCollect() {
                                       ? double(stamps[0] - gpu_timing_prev_end) * period_ms
                                       : 0.0;
             gpu_timing_prev_end = stamps[t.used - 1];
+#if defined(RYTY_DIAG) && !defined(NDEBUG)
+            // DIAG-SGT-925: completion polling can lag. Anchor CPU start/end to
+            // the same clock as the marker, not to the time of this callback.
+            // arg is a native frame ID, distinct from the presenter's F row ID.
+            if (RyDiag::TrackMode()) {
+                const double origin = RyDiag::Seconds(gpu_timing_start);
+                RyDiag::Timeline('T', origin + t.cpu_s, origin + t.cpu_end_s,
+                                 list_ms, gap_ms, t.frame);
+            }
+#endif
             // On the CPU: from the previous list's end to this one's start (a GPU gap about as
             // long means the GPU waited for the recorder; much longer, it ran other work).
             const double cpu_gap_ms =
@@ -1096,7 +1116,10 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
             .pImageMemoryBarriers = images.data(),
         }, where);
     }
-    GpuTimeMark(s); // DIAG-GT7-001
+#if defined(RYTY_DIAG) && !defined(NDEBUG)
+    if (!RyDiag::TrackMode()) // DIAG-SGT-925: avoid timestamps at every barrier.
+#endif
+        GpuTimeMark(s); // DIAG-GT7-001
     s.full_barrier_ring = ring; // PERF-SGT-447
     if (ring) s.full_barrier_mark = ring->Recorded();
     // PERF-SGT-466

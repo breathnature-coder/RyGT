@@ -26,10 +26,29 @@
 #include "common/perf_monitor.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "video_core/renderdoc.h"
+#include "common/game_title.h"
+#include "core/emulator_settings.h"
+#include "core/libraries/kernel/process.h"
+#include <cstdlib>
+#include <string_view>
+#include "ryty_gpu/track_window.h" // DIAG-SGT-925
 
 // Without diagnostics in the build (no RYTY_DIAG) ryty_diag.h has empty inline versions.
 #ifdef RYTY_DIAG
 namespace RyDiag {
+
+// DIAG-SGT-925: independent of SHARED_DIAG so one switch suffices for the renderer.
+static std::atomic<bool> track_active{};
+bool TrackMode() {
+    static const bool mode = [] {
+        const char* s = std::getenv("SHADGT_DIAG_TRACK_WINDOWS");
+        return s && s[0] == '1' && Common::IsGt7();
+    }();
+    return mode;
+}
+bool TrackActive() {
+    return track_active.load(std::memory_order_acquire);
+}
 
 std::atomic<u32> g_profile_tag{0}; // DIAG-GT7-002
 
@@ -1196,7 +1215,7 @@ void Init(State& s) {
     }
     s.samples = std::make_unique<Sample[]>(SampleRingSize);
     const char* counters_only = std::getenv("SHADGT_DIAG_COUNTERS_ONLY");
-    if (!(counters_only && counters_only[0] == '1')) {
+    if (!TrackMode() && !(counters_only && counters_only[0] == '1')) {
         std::thread{SamplerThread}.detach();
     }
     std::thread{WriterThread}.detach();
@@ -1227,7 +1246,7 @@ double Seconds(std::chrono::steady_clock::time_point tp) {
 bool Enabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("SHARED_DIAG");
-        if (!env || env[0] != '1') {
+        if ((!env || env[0] != '1') && !TrackMode()) {
             return false;
         }
         Init(GetState());
@@ -1294,6 +1313,34 @@ void FrameShown() {
         s.frame_ms.push_back(float(ms));
     }
     const u64 frame = ++s.frame_count;
+    // DIAG-SGT-925: key edges are checked only for the foreground game. The
+    // resulting file contains section labels and timing values, no key events.
+    double track_time = 0;
+    if (TrackMode()) {
+        static TrackWindow window;
+        track_time = Seconds(std::chrono::steady_clock::now());
+        DWORD pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        const bool focused = pid == GetCurrentProcessId();
+        if (window.Update(track_time, focused, focused && (GetAsyncKeyState(VK_F6) & 0x8000),
+                          focused && (GetAsyncKeyState(VK_F7) & 0x8000))) {
+            track_active.store(window.section != 0, std::memory_order_release);
+            Timeline('M', track_time, 0, 0, 0, window.section);
+            if (window.section) {
+                // DIAG-SGT-925: record numeric settings only. Flag a custom preset,
+                // either frame generator and the requested flip limit.
+                const char* tv = std::getenv("SHADGT_NEO_TV");
+                const char* extras = std::getenv("SHADGT_NEO_EXTRAS");
+                const char* fps = std::getenv("SHADGT_FPS_LOCK");
+                const u64 flags = (EmulatorSettings.IsFrameGenEnabled() ? 1u : 0u) |
+                                  (EmulatorSettings.IsDlssgEnabled() ? 2u : 0u) |
+                                  (extras && *extras ? 4u : 0u);
+                Timeline('K', track_time, double(Libraries::Kernel::sceKernelIsNeoMode()),
+                         tv && std::string_view{tv} == "1080" ? 1080.0 : 2160.0,
+                         fps ? double(std::strtoul(fps, nullptr, 10)) : 0.0, flags);
+            }
+        }
+    }
     const bool spike = n >= 30 && ms > 1.5 * median && ms - median >= 8.0;
 
     std::array<double, u32(Zone::Count)> delta{};
@@ -1314,6 +1361,17 @@ void FrameShown() {
               pipelines = counters->pipelines_compiled, shaders = counters->shaders_compiled,
               uploads = counters->uploads, upload_bytes = counters->upload_bytes,
               protects = counters->protects;
+    // DIAG-SGT-925: rows F, C and W join on this presented frame number.
+    // F: steady time, frame ms, draws, dispatches. C: builds and uploads.
+    // W: aggregate thread ms, not additive and not a CPU critical path.
+    if (TrackMode() && TrackActive()) {
+        Timeline('F', track_time, ms, double(draws - last_draws),
+                 double(dispatches - last_dispatches), frame);
+        Timeline('C', double(pipelines - last_pipelines), double(shaders - last_shaders),
+                 double(uploads - last_uploads), double(upload_bytes - last_upload_bytes), frame);
+        Timeline('W', delta[u32(Zone::GpuWait)], delta[u32(Zone::CommandWait)],
+                 delta[u32(Zone::PresentWait)], delta[u32(Zone::Present)], frame);
+    }
     if (s.frames_csv) {
         const u64 flip = s.last_flip_tsc.load(std::memory_order_relaxed);
         std::string row = fmt::format("{},{:.3f},{:.2f},{:.2f},{}", frame,
@@ -1335,7 +1393,7 @@ void FrameShown() {
     last_shaders = shaders, last_uploads = uploads, last_upload_bytes = upload_bytes,
     last_protects = protects;
 
-    if (spike) {
+    if (spike && !TrackMode()) { // DIAG-SGT-925: avoid spike dumps while profiling sections.
         {
             std::scoped_lock lk{s.spike_mutex};
             // The window is this frame's interval.

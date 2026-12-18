@@ -53,6 +53,9 @@ enum class Zone : u32 {
 
 #if defined(RYTY_DIAG) && !defined(NDEBUG)
 bool Enabled();
+// DIAG-SGT-925: diagnostics only. The presenter publishes the window to the recorder.
+bool TrackMode();
+bool TrackActive();
 #else
 // Other builds of these sources (shadGT itself, Ryty's other libraries) record nothing.
 constexpr bool Enabled() {

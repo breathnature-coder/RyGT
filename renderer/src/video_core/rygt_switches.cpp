@@ -645,6 +645,10 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_DIAG_COUNTERS_ONLY|flag|Diagnostics & tracing|off|1 (first char) = on; needs SHARED_DIAG=1. Debug builds with RYTY_DIAG only.|Diagnosis: stutter diagnostics without the thread-sampling thread, only counters and the frame CSV. Less overhead.",
     "RYGTSW1|SHADGT_DIAG_FAULT_COST|flag|Diagnostics & tracing|off|1 = on. Diagnostics builds only (Common::DiagEnv).|Diagnosis: times where CPU write-fault handling spends its time (DIAG-194).",
     "RYGTSW1|SHADGT_DIAG_FS_CONST|string|Diagnostics & tracing|none|comma-separated hex pixel shader hashes|Those pixel shaders write magenta to every colour output, to see whether a draw reaches its targets (DIAG-GTS-447). Changes rendering; separate shader store.",
+#if defined(RYTY_DIAG) && !defined(NDEBUG)
+    // DIAG-SGT-925
+    "RYGTSW1|SHADGT_DIAG_TRACK_WINDOWS|flag|Diagnostics & tracing|off|1 = on. Diagnostics builds only.|GT7 only. F6 marks 8 seconds on open track and F7 marks 8 seconds at the stands. Writes frame and GPU timings to timeline.csv. Adds overhead.",
+#endif
     "RYGTSW1|SHADGT_DIAG_GPU_TIME|flag|Diagnostics & tracing|off|1 = on. Diagnostics builds only (Common::DiagEnv).|Measures GPU time per command list with timestamp queries and logs a summary every 10 s. Diagnosis only.",
     "RYGTSW1|SHADGT_DIAG_HISTORY_RANGES|string|Diagnostics & tracing|none|'<hex addr>+<hex size>,...'; with SHADGT_DIAG_WRITE_HISTORY. Diagnostics builds only (Common::DiagEnv).|Diagnosis: write-history notes over these ranges are kept from the start.",
     "RYGTSW1|SHADGT_DIAG_HW_WATCH|string|Diagnostics & tracing|off|'<hex address>,<seconds>' (seconds default 10). Diagnostics builds only (Common::DiagEnv).|Sets a hardware write watch on a guest address after N seconds, dumped when a texture is met there. Diagnosis only.",
