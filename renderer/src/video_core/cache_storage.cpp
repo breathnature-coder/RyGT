@@ -9,6 +9,7 @@
 #include "common/io_file.h"
 #include "common/polyfill_thread.h"
 #include "common/scm_rev.h"
+#include "common/gt7_input_mode.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -319,6 +320,9 @@ void DataBase::Open() {
                 // PERF-SGT-263/264: relaxed float and interpolation by attribute.
                 if (Shader::RelaxedFloat()) {
                     parts += ", relaxed float";
+                }
+                if (Common::Gt7NativeInputsRequested()) { // PERF-GT7-930
+                    parts += ", gt7 native inputs v1";
                 }
                 if (Shader::InterpByAttribute()) {
                     parts += ", interp by attribute (switch)";

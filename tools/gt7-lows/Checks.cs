@@ -24,6 +24,28 @@ class Checks
     {
 #if GT7_CONSTANTS
         // PERF-GT7-929: only the new memo may vary, never draw preparation or quality.
+#if GT7_NATIVE_INPUTS
+        // PERF-GT7-930
+        var baseline = GT7Lows.InputProfile(false);
+        var native = GT7Lows.InputProfile(true);
+        Require(native.Count == baseline.Count && native.Keys.Where(k => baseline[k] != native[k]).Single() == "SHADGT_GT7_NATIVE_INPUTS");
+        Require(native["SHADGT_GT7_NATIVE_INPUTS"] == "1" && baseline["SHADGT_GT7_NATIVE_INPUTS"] == "0");
+        Require(native["SHADGT_GT7_CONSTANT_REUSE"] == "1" && native["SHADGT_NATIVE_PREPARE"] == "0");
+        Require(!native.ContainsKey("SHADGT_MANUAL_INTERP") && native["SHADGT_INTERP_BY_ATTRIBUTE"] == "0");
+        Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_GT7_NATIVE_INPUTS=0"}, native));
+        Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_MANUAL_INTERP=0"}, native));
+        var track = new List<Sample>();
+        for (int i = 0; i < 30; i++)
+        {
+            int n = i >= 26 ? 48 : 60;
+            for (int j = 1; j <= n; j++)
+                track.Add(new Sample { End = i * 1000 + 1000.0 * j / n, Ms = 1000.0 / n });
+        }
+        Require(GT7Lows.WorstStart(track) == 27);
+        Require(GT7Lows.Slice(track, 27, 30).Count == 192 && GT7Lows.Slice(track, 1, 4).Count == 240);
+        track.RemoveRange(track.Count - 4, 4);
+        Require(GT7Lows.WorstStart(track) == 27);
+#endif
         var off = GT7Lows.ConstantsProfile(false);
         var on = GT7Lows.ConstantsProfile(true);
         Require(on.Count == off.Count && on.Keys.Where(k => off[k] != on[k]).Single() == "SHADGT_GT7_CONSTANT_REUSE");
@@ -96,7 +118,10 @@ class Checks
             GT7Lows.Save(result, "x", "A", "4k", rows);
             GT7Lows.Save(result, "y", "B", "4k", rows);
             var output = File.ReadAllLines(result);
-#if GT7_CONSTANTS
+#if GT7_NATIVE_INPUTS
+            Require(output.Count(line => line.Contains(",s27-s30,")) == 2);
+            Require(output.Count(line => line.Contains(",worst4s-")) == 2);
+#elif GT7_CONSTANTS
             Require(output.Count(line => line.Contains(",s15-s20,")) == 2);
 #endif
             Require(output.All(line => line.Split(',').Length == output[0].Split(',').Length));

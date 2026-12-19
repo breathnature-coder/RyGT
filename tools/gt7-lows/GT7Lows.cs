@@ -26,6 +26,37 @@ internal static class GT7Lows
         values["SHADGT_COMPUTE_PREFIX_SNAPSHOT"] = "1";
         return values;
     }
+#if GT7_NATIVE_INPUTS
+    // PERF-GT7-930: both arms retain C's constant memo and the original arithmetic flags.
+    internal static Dictionary<string,string> InputProfile(bool enable)
+    {
+        var options = ConstantsProfile(true);
+        options["SHADGT_GT7_NATIVE_INPUTS"] = enable ? "1" : "0";
+        options["SHADGT_INTERP_BY_ATTRIBUTE"] = "0";
+        // An explicit manual override changes the store key even on NVIDIA.
+        // Keep C's warm store by accepting the original default instead.
+        return options;
+    }
+    internal static int WorstStart(List<Sample> frames)
+    {
+        // Start at a whole-second boundary. Keep the last bucket for a 29.9 s trace.
+        int best = 0;
+        double worst = double.PositiveInfinity;
+        for (int s = 0; s <= 26; ++s)
+        {
+            var part = Slice(frames, s + 1, s + 4);
+            double duration = part.Sum(f => f.Ms);
+            if (duration < 3800) continue;
+            double rate = 1000.0 * part.Count / duration;
+            if (rate < worst) { best = s + 1; worst = rate; }
+        }
+        return best;
+    }
+    internal static List<Sample> Slice(List<Sample> frames, int first, int last)
+    {
+        return frames.Where(f => f.End > (first - 1) * 1000 && f.End <= last * 1000).ToList();
+    }
+#endif
     internal static bool SameQuality(string label)
     {
         return label == "custom_4k_lod_blur_60_noConfiguredFG";
@@ -64,6 +95,10 @@ internal static class GT7Lows
             string[] row = s.Split(new char[] {'='}, 3);
             if (row.Length != 3 || row[0].Trim() != "env" || !row[1].StartsWith("1|")) continue;
             string name = row[1].Substring(2).ToUpperInvariant();
+#if GT7_NATIVE_INPUTS
+            if ((name == "SHADGT_MANUAL_INTERP" || name == "SHADGT_MANUAL_INTERP_ALL") && row[2].Length > 0)
+                throw new InvalidOperationException("请先恢复默认插值设置，停用 " + name);
+#endif
             string expected;
             if ((options.TryGetValue(name, out expected) && expected != row[2]) ||
                 (name == "SHADGT_TESS_LDS_EMULATION" && row[2] != "0" && row[2] != "") ||
@@ -79,7 +114,7 @@ internal static class GT7Lows
             throw new FileNotFoundException("请将工具目录放在 RyGTLauncher.exe 旁边。");
         if (Hash(Path.Combine(Root, "libs", "libSceVideoOut.prx")) != Release)
 #if GT7_CONSTANTS
-            throw new InvalidOperationException("请安装本包自带的 Release C 渲染器。A 和 C 共用同一个文件。");
+            throw new InvalidOperationException("请安装本包自带的 Release 渲染器。两个对照组共用同一个文件。");
 #else
             throw new InvalidOperationException("渲染器与 Release 64963289 不匹配。请确认已换回性能版。");
 #endif
@@ -87,6 +122,11 @@ internal static class GT7Lows
     static void CheckSetup(Dictionary<string,string> options)
     {
         CheckRelease();
+#if GT7_NATIVE_INPUTS
+        foreach (var k in new [] {"SHADGT_MANUAL_INTERP", "SHADGT_MANUAL_INTERP_ALL"})
+            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(k)))
+                throw new InvalidOperationException("请先移除环境中的自定义插值设置 " + k);
+#endif
         var lds = Environment.GetEnvironmentVariable("SHADGT_TESS_LDS_EMULATION");
         if ((!string.IsNullOrEmpty(lds) && lds != "0") ||
             Environment.GetEnvironmentVariable("SHADGT_NATIVE") == "0")
@@ -225,13 +265,19 @@ internal static class GT7Lows
             if (rows.Count == 0) return;
             var s = new Stats(rows);
             lines.Add(string.Join(",", stamp, arm, label, scope, s.Values()));
-            if (scope == "total" || scope == "first10s" || scope == "s15-s20")
+            if (scope == "total" || scope == "first10s" || scope == "s15-s20" || scope.StartsWith("worst4s-") || scope == "s27-s30")
                 Console.WriteLine("{0}  平均 {1:F2} FPS   1% Low {2:F2}   超过 20 ms 共 {3} 帧   最长连续 {4:F0} ms",
                                   scope, s.Fps, s.Low, s.Slow50, s.Longest);
         };
         add("total", frames);
         add("first10s", frames.Where(f => f.End <= 10000).ToList());
-#if GT7_CONSTANTS
+#if GT7_NATIVE_INPUTS
+        // PERF-GT7-930: fixed Blue Moon Bay segments plus the lowest rolling four buckets.
+        add("s1-s4", Slice(frames, 1, 4));
+        add("s27-s30", Slice(frames, 27, 30));
+        int first = WorstStart(frames);
+        if (first > 0) add("worst4s-s" + first + "-s" + (first + 3), Slice(frames, first, first + 3));
+#elif GT7_CONSTANTS
         // PERF-GT7-929: match buckets s15 through s20 from the earlier captures.
         add("s15-s20", frames.Where(f => f.End > 14000 && f.End <= 20000).ToList());
 #endif
@@ -244,7 +290,13 @@ internal static class GT7Lows
     {
         if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("请以普通用户启动，避免游戏继承管理员权限。");
-#if GT7_CONSTANTS
+#if GT7_NATIVE_INPUTS
+        Console.WriteLine("GT7  |  Release D  |  蓝月湾 30 秒对照  |  930");
+        Console.WriteLine("D  新插值路径并采样       C  原插值路径并采样");
+        Console.WriteLine("P  试跑 D，不采样         R  补采当前游戏，组别标为 R");
+        Console.WriteLine("保持 4K TV 棋盘格、1.3 倍模型细节距离与比赛动态模糊，比赛 60 帧，关闭所有插帧。");
+        Console.WriteLine("D 使用独立着色器缓存，先预热。采样时只有 PresentMon 可能请求 Windows 授权。");
+#elif GT7_CONSTANTS
         Console.WriteLine("GT7  |  Release C  |  戴通纳 30 秒对照  |  929");
         Console.WriteLine("C  开启常量复用并采样     A  关闭常量复用并采样");
         Console.WriteLine("P  仅试跑 C，无采样      R  补采当前游戏，组别标为 R");
@@ -264,7 +316,11 @@ internal static class GT7Lows
             using (var game = Game()) Capture(game, "R");
             return;
         }
-#if GT7_CONSTANTS
+#if GT7_NATIVE_INPUTS
+        if (key != ConsoleKey.C && key != ConsoleKey.D && key != ConsoleKey.P) return;
+        string arm = key == ConsoleKey.C ? "C" : "D";
+        var options = InputProfile(arm == "D");
+#elif GT7_CONSTANTS
         if (key != ConsoleKey.A && key != ConsoleKey.C && key != ConsoleKey.P) return;
         string arm = key == ConsoleKey.A ? "A" : "C";
         var options = ConstantsProfile(arm == "C");

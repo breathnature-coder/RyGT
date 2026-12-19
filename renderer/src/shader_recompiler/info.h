@@ -201,6 +201,7 @@ struct Info : InfoPersistent {
     std::bitset<NUM_IMAGES> image_srgb_used{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
+    u32 gt7_sample0_inputs{}; // PERF-GT7-930: transient mask for SPIR-V emission only
 
     Info() = default;
     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)

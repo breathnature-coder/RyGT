@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include "common/logging/log.h"
 #include "common/path_util.h"
+#include "common/gt7_input_mode.h"
 #include "common/scope_exit.h"
 #include "common/types.h"
 #include "core/file_sys/ifile.h"
@@ -156,7 +157,12 @@ static auto UserPaths = [] {
 #ifdef RYTY_GPU
     // FIX-SGT-924: keep the test renderer's packed stores and pruning away from the
     // December 3 / phase-21 loose files. Keep the same parent for game detection.
-    create_path(PathType::CacheDir, user_dir.parent_path() / "shaders-4ktv");
+    // PERF-GT7-930: keep a cold D cache separate from the existing C cache.
+    if (Common::Gt7NativeInputsRequested()) {
+        create_path(PathType::CacheDir, user_dir.parent_path() / "shaders-4ktv-d");
+    } else {
+        create_path(PathType::CacheDir, user_dir.parent_path() / "shaders-4ktv");
+    }
 #else
     create_path(PathType::CacheDir, user_dir / CACHE_DIR);
 #endif

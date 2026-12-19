@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: PipelineCache's construction, destruction and the driver cache, moved from vk_pipeline_cache.cpp.
 #include "video_core/shader_store_prune.h"
+#include "common/gt7_input_mode.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 
 namespace Vulkan {
@@ -362,6 +363,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                          instance.IsAmdLegacyShaderCompiler()) ||
                         Shader::InterpByAttribute()); // PERF-SGT-264
             }(),
+        // PERF-GT7-930: leave the manual path in place until we can prove a full input.
+        .gt7_native_inputs = Common::Gt7NativeInputsRequested() && Common::IsGt7() &&
+                              instance.GetDriverID() == vk::DriverId::eNvidiaProprietary &&
+                              !Shader::InterpByAttribute(),
         // FIX-SGT-139: GCN code leaves out the shared memory barriers of a 64-thread workgroup,
         // one wave there. RX 7000/9000 on AMD's driver (LLPC) need them too, though their compute
         // runs 64 wide (RyGT #92: GT7 sky flicker on an RX 9050, gone with them); so do they on

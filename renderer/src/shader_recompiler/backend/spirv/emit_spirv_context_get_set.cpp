@@ -124,6 +124,15 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
     if (IR::IsParam(attr)) {
         const u32 param_index{u32(attr) - u32(IR::Attribute::Param0)};
         const auto& param{ctx.input_params.at(param_index)};
+        // PERF-GT7-930: a checkerboard input keeps the original quad-dependent
+        // sample 0 offset. No Sample decoration or per-sample invocation.
+        if ((ctx.info.gt7_sample0_inputs & (u32{1} << param_index)) &&
+            Sirit::ValidId(ctx.sample_table_offset)) {
+            const auto value = ctx.OpInterpolateAtOffset(ctx.F32[param.num_components], param.id,
+                                                          ctx.sample_table_offset);
+            return param.num_components == 1 ? value
+                                             : ctx.OpCompositeExtract(ctx.F32[1], value, comp);
+        }
         const Id value = [&] {
             if (param.is_array) {
                 ASSERT(param.num_components > 1);

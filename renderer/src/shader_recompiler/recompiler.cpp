@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include <cstdlib>
+#include <vector>
 #include <fmt/format.h>
 #include <magic_enum/magic_enum.hpp>
 #include "common/logging/log.h"
@@ -11,6 +13,7 @@
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/structured_control_flow.h"
 #include "shader_recompiler/frontend/translate/translate.h"
+#include "shader_recompiler/gt7_native_inputs.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/ir/post_order.h"
@@ -22,6 +25,78 @@
 #endif
 
 namespace Shader {
+
+// PERF-GT7-930: choose hardware interpolation only after the original P1/P2
+// operations and all uses of their inputs are known. A raw vertex read, a mixed
+// qualifier or an aliased location leaves every channel on the original path.
+static void LowerGt7Inputs(IR::Program& program, const RuntimeInfo& runtime) {
+    using namespace Gt7Inputs;
+    auto& info = program.info;
+    const auto& fs = runtime.hw.fs;
+    if (fs.single_sample_barycentric || fs.clip_distance_emulation ||
+        fs.num_inputs > IR::NumParams || (!fs.PixelRate() && fs.num_samples != 1)) {
+        return;
+    }
+    const bool sample0 = fs.PixelRate() && fs.SampleTable() &&
+                         (!fs.SampleTableInOffsets() ||
+                          info.buffers.size() <= PushData::Sample0OffsetsMaxBuffers);
+    std::array<Coverage, IR::NumParams> usage{};
+    struct Candidate {
+        IR::Inst* result;
+        IR::Inst* base;
+        u32 index;
+    };
+    std::vector<Candidate> candidates;
+    for (auto* block : program.post_order_blocks) {
+        for (auto& inst : block->Instructions()) {
+            const auto op = inst.GetOpcode();
+            if (op == IR::Opcode::GetAttribute || op == IR::Opcode::GetAttributeU32 ||
+                op == IR::Opcode::GetAttributeU1) {
+                const auto attr = inst.Arg(0).Attribute();
+                if (IR::IsParam(attr)) {
+                    ++usage[u32(attr) - u32(IR::Attribute::Param0)].reads;
+                }
+                continue;
+            }
+            if (op != IR::Opcode::FPFma32) continue;
+            const auto site = Match(inst);
+            if (site == Site::None) continue;
+            auto* base = inst.Arg(2).Inst()->Arg(2).Inst();
+            const u32 index = u32(base->Arg(0).Attribute()) - u32(IR::Attribute::Param0);
+            usage[index].Add(site);
+            candidates.push_back({&inst, base, index});
+        }
+    }
+    if (candidates.empty()) return;
+    for (u32 n = 0; n < fs.num_inputs; ++n) {
+        const auto& input = fs.inputs[n];
+        usage[n].reject |= input.is_default || input.is_flat ||
+                           info.fs_interpolation[n].primary != Qualifier::PerVertex;
+        for (u32 m = 0; m < n; ++m) {
+            if (input.param_index == fs.inputs[m].param_index && usage[n].reads && usage[m].reads) {
+                usage[n].reject = usage[m].reject = true;
+            }
+        }
+    }
+    bool changed = false;
+    for (const auto& [result, base, n] : candidates) {
+        if (n >= fs.num_inputs || !usage[n].Eligible(sample0)) continue;
+        result->ClearArgs();
+        result->ReplaceOpcode(IR::Opcode::GetAttribute);
+        result->SetArg(0, base->Arg(0));
+        result->SetArg(1, base->Arg(1));
+        result->SetArg(2, base->Arg(2));
+        info.fs_interpolation[n] = {Qualifier::Smooth, Qualifier::None};
+        if (usage[n].site == Site::Sample0) {
+            info.gt7_sample0_inputs |= u32{1} << n;
+            // Retain the sample-table dependency for pipeline selection and
+            // EmitPrologue even when the last manual barycentric pair disappears.
+            info.loads.Set(IR::Attribute::BaryCoordSmoothSample);
+        }
+        changed = true;
+    }
+    if (changed) Optimization::DeadCodeEliminationPass(program);
+}
 
 IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
     size_t num_syntax_blocks{};
@@ -538,6 +613,13 @@ IR::Program TranslateProgramBack(FrontendHandle state) {
  #ifndef NDEBUG
     NanTracePass(program, info);
  #endif
+    // PERF-GT7-930: wait for final SSA and pruning. Never alter flat/mixed inputs.
+    if (profile.gt7_native_inputs && profile.needs_manual_interpolation &&
+        profile.supports_fragment_shader_barycentric &&
+        !profile.supports_amd_shader_explicit_vertex_parameter &&
+        runtime_info.hw_stage == HwStage::Fragment && runtime_info.sw_stage == SwStage::Fragment) {
+        LowerGt7Inputs(program, runtime_info);
+    }
     Shader::Optimization::CollectShaderInfoPass(program, profile);
 #ifndef NDEBUG
     Shader::IR::DumpProgram(program, info);
