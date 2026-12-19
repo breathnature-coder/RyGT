@@ -14,7 +14,25 @@ using System.Web.Script.Serialization;
 
 internal static class GT7Lows
 {
+#if GT7_CONSTANTS
+    // PERF-GT7-929: pin to the exact PRX from the same Windows Release build.
+    const string Release = Pinned.Renderer;
+    internal static Dictionary<string,string> ConstantsProfile(bool enable)
+    {
+        var values = Profile(false);
+        values["SHADGT_GT7_CONSTANT_REUSE"] = enable ? "1" : "0";
+        values["SHADGT_NATIVE_REUSE"] = "1";
+        values["SHADGT_SMALL_BUFFER_COPY"] = "4096";
+        values["SHADGT_COMPUTE_PREFIX_SNAPSHOT"] = "1";
+        return values;
+    }
+    internal static bool SameQuality(string label)
+    {
+        return label == "custom_4k_lod_blur_60_noConfiguredFG";
+    }
+#else
     const string Release = "7c06119b3ef3ef79f2f7ab13fdb73b958bd15e87aacb756fac0be94d90eca46b";
+#endif
     const string Launcher = "RyGTLauncher.exe";
     static readonly string Home = AppDomain.CurrentDomain.BaseDirectory;
     static readonly string Root = File.Exists(Path.Combine(Home, Launcher)) ? Home :
@@ -60,7 +78,11 @@ internal static class GT7Lows
         if (!File.Exists(Path.Combine(Root, Launcher)))
             throw new FileNotFoundException("请将工具目录放在 RyGTLauncher.exe 旁边。");
         if (Hash(Path.Combine(Root, "libs", "libSceVideoOut.prx")) != Release)
+#if GT7_CONSTANTS
+            throw new InvalidOperationException("请安装本包自带的 Release C 渲染器。A 和 C 共用同一个文件。");
+#else
             throw new InvalidOperationException("渲染器与 Release 64963289 不匹配。请确认已换回性能版。");
+#endif
     }
     static void CheckSetup(Dictionary<string,string> options)
     {
@@ -152,7 +174,7 @@ internal static class GT7Lows
     static void Capture(Process game, string arm)
     {
         if (game == null || game.HasExited)
-            throw new InvalidOperationException("未检测到正在运行的 GT7，请用 A 或 B 启动。");
+            throw new InvalidOperationException("未检测到正在运行的 GT7，请用本工具启动。");
         if (!string.Equals(Path.GetFullPath(Path.GetDirectoryName(game.MainModule.FileName)).TrimEnd('\\'),
             Path.GetFullPath(Root).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("GT7 进程来自另一目录，无法对照。");
@@ -163,8 +185,13 @@ internal static class GT7Lows
         Directory.CreateDirectory(folder);
         string args = Arguments(pid, Guid.NewGuid().ToString("N"), Path.Combine(folder, "raw.csv"));
         Console.WriteLine("配置标签 {0}。请确认关闭内外插帧，设置比赛 60 帧。", settings);
+#if GT7_CONSTANTS
+        if (!SameQuality(settings))
+            throw new InvalidOperationException("本次未采样。请核对 GT7 自定义画质，开启 4K TV 棋盘格、1.3 倍模型细节距离及比赛动态模糊，比赛 60 帧，关闭帧生成。请保持与上次相同的其余选项。");
+#else
         if (!settings.StartsWith("4k_") && !settings.StartsWith("full_"))
             Console.WriteLine("未读到标准 4K TV 或 Full 预设。请核对启动器，勿混用不同画质的样本。");
+#endif
         string error;
         int rc = RunMonitor(Monitor(args, false), out error);
         if (NeedsConsent(rc, error, Directory.GetFiles(folder, "raw*.csv").Any()))
@@ -198,12 +225,16 @@ internal static class GT7Lows
             if (rows.Count == 0) return;
             var s = new Stats(rows);
             lines.Add(string.Join(",", stamp, arm, label, scope, s.Values()));
-            if (scope == "total" || scope == "first10s")
+            if (scope == "total" || scope == "first10s" || scope == "s15-s20")
                 Console.WriteLine("{0}  平均 {1:F2} FPS   1% Low {2:F2}   超过 20 ms 共 {3} 帧   最长连续 {4:F0} ms",
                                   scope, s.Fps, s.Low, s.Slow50, s.Longest);
         };
         add("total", frames);
         add("first10s", frames.Where(f => f.End <= 10000).ToList());
+#if GT7_CONSTANTS
+        // PERF-GT7-929: match buckets s15 through s20 from the earlier captures.
+        add("s15-s20", frames.Where(f => f.End > 14000 && f.End <= 20000).ToList());
+#endif
         foreach (var bucket in frames.GroupBy(f => (int)Math.Ceiling(f.End / 1000)))
             add("s" + bucket.Key, bucket.ToList());
         File.AppendAllLines(file, lines, new UTF8Encoding(false));
@@ -213,10 +244,18 @@ internal static class GT7Lows
     {
         if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("请以普通用户启动，避免游戏继承管理员权限。");
+#if GT7_CONSTANTS
+        Console.WriteLine("GT7  |  Release C  |  戴通纳 30 秒对照  |  929");
+        Console.WriteLine("C  开启常量复用并采样     A  关闭常量复用并采样");
+        Console.WriteLine("P  仅试跑 C，无采样      R  补采当前游戏，组别标为 R");
+        Console.WriteLine("保持自定义 4K TV、模型细节距离与比赛动态模糊，比赛 60 帧，关闭内外插帧。");
+        Console.WriteLine("采样时仅 PresentMon 可能请求 Windows 授权。其他键退出。");
+#else
         Console.WriteLine("GT7  |  Release 64963289  |  戴通纳 30 秒对照  |  928");
         Console.WriteLine("A  基准并采样        B  双线程绘制预处理并采样");
         Console.WriteLine("R  补采已运行的 GT7，保留当前设置        P  仅试用 B，不采样");
         Console.WriteLine("A、B、R 在权限不足时会请求 Windows 授权，仅限 PresentMon。其他键退出。");
+#endif
         var key = Console.ReadKey(true).Key;
         if (key == ConsoleKey.R)
         {
@@ -225,9 +264,15 @@ internal static class GT7Lows
             using (var game = Game()) Capture(game, "R");
             return;
         }
+#if GT7_CONSTANTS
+        if (key != ConsoleKey.A && key != ConsoleKey.C && key != ConsoleKey.P) return;
+        string arm = key == ConsoleKey.A ? "A" : "C";
+        var options = ConstantsProfile(arm == "C");
+#else
         if (key != ConsoleKey.A && key != ConsoleKey.B && key != ConsoleKey.P) return;
         string arm = key == ConsoleKey.A ? "A" : "B";
         var options = Profile(arm == "B");
+#endif
         CheckSetup(options);
         if (Game() != null || Process.GetProcessesByName("RyGTLauncher").Length != 0)
             throw new InvalidOperationException("切换组别需先退出游戏和启动器。补采当前游戏请用 R。");

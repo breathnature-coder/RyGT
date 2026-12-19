@@ -237,6 +237,36 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         NotePerFrameRange(address, size);
         Ctx().last_bound = Bound::InPlace;
         Ctx().memo_kind = MemoKind::None;
+        // PERF-GT7-929: only PERF-SGT-462's read-only, non-region snapshots.
+        // Leave all writable, recently GPU-written, sparse and wrapped paths alone.
+        static const bool enabled = [] {
+            const char* value = std::getenv("SHADGT_GT7_CONSTANT_REUSE");
+            return !value || value[0] != '0';
+        }();
+        auto& stream = Ctx().stream;
+        if (!Common::DiagnosticsBuilt && enabled && size && size <= Stream::ConstantMemo::MaxBytes &&
+            stream.list && stream.upload_incarnation && !stream.wrapped_list && ReuseOn() &&
+            Common::IsGt7() && !PrepareEnabled() && RytyGtsInRace() && !r.FrameDumpCollecting()) {
+            if (!stream.gt7_constants) {
+                stream.gt7_constants = std::make_unique<Stream::ConstantMemo>();
+            }
+            const auto* source = reinterpret_cast<const void*>(address);
+            const auto binding = stream.gt7_constants->Try(
+                stream.upload_incarnation, address, size,
+                [&] { return Native::ReadablePrefix(source, size) == size; },
+                [&](const void* bytes, bool& match) {
+                    return Core::RytyMemory::GuardedEqual(source, bytes, size, match);
+                },
+                [&](void* bytes) { return Core::RytyMemory::GuardedCopy(bytes, source, size); },
+                [&](const void* bytes) {
+                    const auto [buffer, offset, data] = Allocate(size, r.instance.StorageMinAlignment());
+                    std::memcpy(data, bytes, size);
+                    return std::pair{buffer, offset};
+                });
+            if (binding) {
+                return binding;
+            }
+        }
         return SnapshotRange(address, size);
     }
     const u32 flags = copy_small ? 3u : u32(write) | (u32(mirror) << 1);

@@ -22,6 +22,19 @@ class Checks
     }
     public static int Main()
     {
+#if GT7_CONSTANTS
+        // PERF-GT7-929: only the new memo may vary, never draw preparation or quality.
+        var off = GT7Lows.ConstantsProfile(false);
+        var on = GT7Lows.ConstantsProfile(true);
+        Require(on.Count == off.Count && on.Keys.Where(k => off[k] != on[k]).Single() == "SHADGT_GT7_CONSTANT_REUSE");
+        Require(on["SHADGT_GT7_CONSTANT_REUSE"] == "1" && off["SHADGT_GT7_CONSTANT_REUSE"] == "0");
+        Require(on["SHADGT_NATIVE_PREPARE"] == "0" && on["SHADGT_SMALL_BUFFER_COPY"] == "4096");
+        Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_GT7_CONSTANT_REUSE=0"}, on));
+        var label = GT7Lows.SettingsLabel(@"{""GPU"":{""ps4_pro_mode"":""custom"",""ps4_pro_checkerboard"":true,""ps4_pro_lod"":true,""ps4_pro_blur"":true,""race_fps_lock"":60}}");
+        Require(GT7Lows.SameQuality(label));
+        foreach (var drop in new [] {"_lod", "_blur", "_4k", "_60", "_noConfiguredFG"})
+            Require(!GT7Lows.SameQuality(label.Replace(drop, "")));
+#endif
         var a = GT7Lows.Profile(false);
         var b = GT7Lows.Profile(true);
         Require(a.Count == b.Count && a.Keys.Where(k => a[k] != b[k]).Single() == "SHADGT_NATIVE_PREPARE");
@@ -83,6 +96,9 @@ class Checks
             GT7Lows.Save(result, "x", "A", "4k", rows);
             GT7Lows.Save(result, "y", "B", "4k", rows);
             var output = File.ReadAllLines(result);
+#if GT7_CONSTANTS
+            Require(output.Count(line => line.Contains(",s15-s20,")) == 2);
+#endif
             Require(output.All(line => line.Split(',').Length == output[0].Split(',').Length));
             Require(output.Count(line => line.Contains(",total,")) == 2 && output.Count(line => line.StartsWith("run,")) == 1);
             File.WriteAllLines(csv, lines.Take(500));

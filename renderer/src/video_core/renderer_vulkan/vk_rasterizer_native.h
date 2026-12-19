@@ -1,3 +1,4 @@
+#include "video_core/renderer_vulkan/gt7_constant_reuse.h"
 #include "video_core/renderer_vulkan/page_coverage.h"
 #include "video_core/renderer_vulkan/page_watch_tracker.h"
 #include "video_core/renderer_vulkan/descriptor_set_reserve.h"
@@ -461,6 +462,9 @@ private:
         std::vector<Chunk> chunks;
         u64 chunk_used = 0;
         u64 upload_incarnation = 1;
+        // PERF-GT7-929: follows the owning stream even when HUD streams swap.
+        using ConstantMemo = Gt7ConstantReuse<std::pair<vk::Buffer, u64>>;
+        std::unique_ptr<ConstantMemo> gt7_constants;
         // Flattened user data is read-only. Keep the last immutable upload for each
         // stage until this command list retires; compare bytes, never just addresses.
         struct FlatUpload {
