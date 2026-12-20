@@ -45,6 +45,17 @@ class Checks
 #if GT7_LONG_CAPTURE
 #if GT7_TESS_FRAGMENT
         // PERF-GT7-932: D and F keep the same picture settings and D interpolation.
+#if GT7_PASS_PROFILE
+        // DIAG-GT7-933: one experimental option, QPC-aligned raw capture.
+        var sparse = GT7Lows.PassProfile(true);
+        var noProbe = GT7Lows.PassProfile(false);
+        Require(sparse.Count == noProbe.Count &&
+                sparse.Keys.Where(k => sparse[k] != noProbe[k]).Single() == "SHADGT_DIAG_GT7_PASS_PROFILE");
+        Require(sparse["SHADGT_DIAG_GT7_PASS_PROFILE"] == "1" && noProbe["SHADGT_DIAG_GT7_PASS_PROFILE"] == "0");
+        Require(sparse["SHADGT_GT7_TESS_FRAGMENT"] == "1" && sparse["SHADGT_NATIVE_PREPARE"] == "0");
+        Require(GT7Lows.Arguments(77, "sample", "test.csv").Contains(" --qpc_time "));
+        Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_DIAG_GT7_PASS_PROFILE=0"}, sparse));
+#endif
         var split = GT7Lows.TessProfile(true);
         var original = GT7Lows.TessProfile(false);
         Require(split.Count == original.Count && split.Keys.Where(k => split[k] != original[k]).Single() == "SHADGT_GT7_TESS_FRAGMENT");

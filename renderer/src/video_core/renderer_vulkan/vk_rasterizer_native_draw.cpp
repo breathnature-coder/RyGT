@@ -4668,15 +4668,37 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     ProbeDraw(targets, regs); // DIAG-170 (diagnosis)
     StripDraw(targets);       // DIAG-173 (diagnosis)
 #endif
+#if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
     if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001
         ++seg->draws;
         const u64 prims = u64(regs.num_indices) * std::max<u32>(regs.num_instances.NumInstances(), 1);
+#ifdef SHADGT_GT7_GPU_PROFILE // DIAG-GT7-933: metadata only for sampled segments
+        const auto& stages = pipeline->GetStages();
+        const auto* fs = stages[u32(Shader::SwStage::Fragment)];
+        const auto* vs = stages[u32(Shader::SwStage::Vertex)];
+        if (seg->draws == 1) {
+            seg->width = targets.state.width;
+            seg->height = targets.state.height;
+            seg->layers = targets.state.num_layers;
+            seg->first_ps = fs ? fs->pgm_hash : 0;
+        } else if (seg->width != targets.state.width || seg->height != targets.state.height ||
+                   seg->layers != targets.state.num_layers) {
+            seg->mixed_target = true;
+        }
+        seg->last_ps = fs ? fs->pgm_hash : 0;
+        seg->depth_draws += targets.state.num_color_attachments == 0;
+        seg->tess_draws += stages[u32(Shader::SwStage::TessellationEval)] != nullptr;
+        seg->multi_instance += regs.num_instances.NumInstances() > 1;
+        seg->indirect_draws += indirect != nullptr;
+        if (prims > seg->max_prims) seg->max_prims_vs = vs ? vs->pgm_hash : 0;
+#endif
         if (prims > seg->max_prims) {
             const Shader::Info* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
             seg->max_prims = prims;
             seg->max_prims_ps = ps ? ps->pgm_hash : 0;
         }
     }
+#endif
     RecordPartitionClock tail_partition{parallel?&parallel->record_partition[partition_mode][1]:nullptr};
     if (!feedback.empty()) {
         EndRendering();

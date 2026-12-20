@@ -1041,14 +1041,19 @@ void NativeRenderer::DispatchDirect() {
         if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
             GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done
         }
+#if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
         if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001
             ++seg->dispatches;
+#ifdef SHADGT_GT7_GPU_PROFILE
+            seg->last_cs = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
+#endif
             const u64 groups = u64(cs_program.dim_x) * cs_program.dim_y * cs_program.dim_z;
             if (groups > seg->max_groups) {
                 seg->max_groups = groups;
                 seg->max_groups_cs = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
             }
         }
+#endif
         ProbeDispatch(pipeline->GetStage(Shader::SwStage::Compute), b, true); // DIAG-175
     }
     SceneTrace::GpuEnd(s.cmd);
@@ -1189,9 +1194,14 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }else if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-indirect-snapshot id={} skipped=capacity",SceneTrace::Id()));
     SceneTrace::GpuBegin(s.cmd);
     cmdbuf.dispatchIndirect(args->first, args->second);
+#if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
     if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001 (groups unknown here)
         ++seg->dispatches;
+#ifdef SHADGT_GT7_GPU_PROFILE
+        seg->last_cs = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
+#endif
     }
+#endif
     SceneTrace::GpuEnd(s.cmd);
     if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
         GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done

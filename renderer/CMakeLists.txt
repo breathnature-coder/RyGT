@@ -323,6 +323,15 @@ endif()
 include_directories(src)
 # After the externals: only this project's code sees it.
 add_compile_definitions($<${SHADGT_DIAGNOSTICS_ON}:SHADGT_DIAGNOSTICS>)
+# DIAG-GT7-933: opt-in, optimized measurement build. Never add probes to production Release.
+option(SHADGT_GT7_GPU_PROFILE "GT7 sparse GPU timestamp diagnostics only" OFF)
+if (SHADGT_GT7_GPU_PROFILE)
+    if (NOT CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo" OR NOT SHADGT_DIAGNOSTICS STREQUAL "OFF")
+        message(FATAL_ERROR "GT7 sparse profile requires RelWithDebInfo and SHADGT_DIAGNOSTICS=OFF")
+    endif()
+    add_compile_definitions(SHADGT_GT7_GPU_PROFILE)
+endif()
+
 
 set(AJM_LIB src/core/libraries/ajm/ajm.cpp
             src/core/libraries/ajm/ajm.h

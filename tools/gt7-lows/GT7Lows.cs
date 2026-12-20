@@ -59,6 +59,16 @@ internal static class GT7Lows
         options["SHADGT_TESSELLATION"] = "1";
         return options;
     }
+#if GT7_PASS_PROFILE
+    // DIAG-GT7-933: both arms keep the F rendering path and cache. Only sparse sampling differs.
+    internal static Dictionary<string,string> PassProfile(bool enable)
+    {
+        var options = TessProfile(true);
+        options["SHADGT_PARALLEL_RECORDING"] = "0"; // sample the serial native stream
+        options["SHADGT_DIAG_GT7_PASS_PROFILE"] = enable ? "1" : "0";
+        return options;
+    }
+#endif
 #endif
     internal static int WorstStart(List<Sample> frames)
     {
@@ -121,6 +131,13 @@ internal static class GT7Lows
     {
         foreach (string s in entries)
         {
+#if GT7_PASS_PROFILE
+            string probe;
+            if (options.TryGetValue("SHADGT_DIAG_GT7_PASS_PROFILE", out probe) && probe == "1" &&
+                (s.Trim().Equals("stdout_level=Error", StringComparison.OrdinalIgnoreCase) ||
+                 s.Trim().Equals("stdout_level=Critical", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException("G 版保留 Warning 日志级别，否则阶段样本无法写出。");
+#endif
             string[] row = s.Split(new char[] {'='}, 3);
             if (row.Length != 3 || row[0].Trim() != "env" || !row[1].StartsWith("1|")) continue;
             string name = row[1].Substring(2).ToUpperInvariant();
@@ -208,6 +225,9 @@ internal static class GT7Lows
     {
         return "--process_id " + pid + " --session_name RyGT_" + code +
             " --hotkey CTRL+F7 --timed " + CaptureSeconds.ToString(Sample.Inv) + " --terminate_after_timed --terminate_on_proc_exit" +
+#if GT7_PASS_PROFILE
+            " --qpc_time" +
+#endif
             " --no_console_stats --no_track_input --output_file \"" + file + "\"";
     }
     // FIX-GT7-928: 6 can also mean a session name collision or a bad path.
@@ -289,6 +309,33 @@ internal static class GT7Lows
         string label = settings == ReadLabel() ? settings : "changed";
         Save(file, stamp, arm, label, frames);
         Console.WriteLine("已写入 " + file);
+#if GT7_PASS_PROFILE
+        if (arm == "G" || arm == "R") {
+            // Renderer uses the normal asynchronous warning sink. Extract only our records;
+            // never package the entire user log or interrupt gameplay to read it.
+            Thread.Sleep(1500);
+            string log = Path.Combine(Root, "logs", "CUSA24769", "stdout.log");
+            try {
+                if (!File.Exists(log)) throw new FileNotFoundException("未找到本次游戏 stdout.log。", log);
+                var path = Path.Combine(folder, "gpu-pass.log");
+                int n = 0;
+                using (var reader = new StreamReader(new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)))
+                using (var writer = new StreamWriter(path, false, new UTF8Encoding(false))) {
+                    string line;
+                    while ((line = reader.ReadLine()) != null) {
+                        int start = line.IndexOf("DIAG-GT7-933", StringComparison.Ordinal);
+                        if (start < 0) continue;
+                        if (line.IndexOf("DIAG-GT7-933 frame=", StringComparison.Ordinal) >= 0) ++n;
+                        writer.WriteLine(line.Substring(start));
+                    }
+                }
+                Console.WriteLine("已提取 {0} 条 GPU 列表样本。请发送本次 results 子目录（raw.csv 和 gpu-pass.log）及汇总。", n);
+                if (n == 0) Console.WriteLine("未取得 GPU 样本，请保留完整 stdout.log，文件为 " + log);
+            } catch (IOException e) {
+                Console.WriteLine("原始呈现记录已保存，GPU 日志提取失败。请保留 " + log + "。" + e.Message);
+            }
+        }
+#endif
     }
 
     internal static void Save(string file, string stamp, string arm, string label, List<Sample> frames)
@@ -342,7 +389,13 @@ internal static class GT7Lows
     {
         if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("请以普通用户启动，避免游戏继承管理员权限。");
-#if GT7_TESS_FRAGMENT
+#if GT7_PASS_PROFILE
+        Console.WriteLine("GT7  |  GPU 阶段采样 G  |  蓝月湾 90 秒  |  933");
+        Console.WriteLine("G  稀疏 GPU 阶段采样 + PresentMon    F  同构建，关闭阶段采样");
+        Console.WriteLine("P  仅试跑 F              R  补采运行中的游戏");
+        Console.WriteLine("保持 4K TV、1.3 倍细节距离、比赛动态模糊、60 帧，关闭所有插帧。");
+        Console.WriteLine("采样后自动提取阶段记录，请发送本次 results 子目录及汇总。");
+#elif GT7_TESS_FRAGMENT
         Console.WriteLine("GT7  |  Release F  |  蓝月湾 90 秒  |  932");
         Console.WriteLine("F  试验分阶段编译并采样      D  基准并采样");
         Console.WriteLine("P  仅试跑 F，不采样         R  补采已运行的游戏，标记为 R");
@@ -380,7 +433,11 @@ internal static class GT7Lows
             using (var game = Game()) Capture(game, "R");
             return;
         }
-#if GT7_TESS_FRAGMENT
+#if GT7_PASS_PROFILE
+        if (key != ConsoleKey.G && key != ConsoleKey.F && key != ConsoleKey.P) return;
+        string arm = key == ConsoleKey.G ? "G" : "F";
+        var options = PassProfile(arm == "G");
+#elif GT7_TESS_FRAGMENT
         if (key != ConsoleKey.D && key != ConsoleKey.F && key != ConsoleKey.P) return;
         string arm = key == ConsoleKey.D ? "D" : "F";
         var options = TessProfile(arm == "F");

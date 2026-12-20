@@ -41,7 +41,9 @@ void NativeRenderer::Splice(std::source_location where) {
         GlobalBarrier(); // NAT-112: written back in this submission
     }
     const bool wrapped = s.wrapped_list != nullptr; // FIX-188: Intel Arc (#65)
+#if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
     GpuTimeEnd(s, r.scheduler.CurrentTick()); // DIAG-GT7-001
+#endif
     if (!wrapped) {
         s.list->End();
     }
@@ -81,7 +83,9 @@ void NativeRenderer::Splice(std::source_location where) {
     late_bound_prepared.clear();
     const u64 tick = r.scheduler.CurrentTick();
     QueueCpuWritebacks(tick); // FIX-SGT-266: those not already queued ahead of a fence
+#if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
     GpuTimeCollect(); // DIAG-GT7-001: lists the GPU finished
+#endif
     SpliceHudStream(tick); // GT7-UW
     if (!s.remembered_fill_receipts.empty()) {
         // Keep the stream owners until queueing succeeds: allocation failure in

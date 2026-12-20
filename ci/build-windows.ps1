@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][ValidateSet('Launcher','Renderer','Runtime','Tools')][string]$Target, [ValidateSet('Release','Diagnostics')][string]$Flavor='Release')
+param([Parameter(Mandatory=$true)][ValidateSet('Launcher','Renderer','Runtime','Tools')][string]$Target, [ValidateSet('Release','Diagnostics','GpuProfile')][string]$Flavor='Release')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 Set-Location (Split-Path $PSScriptRoot -Parent)
@@ -6,7 +6,9 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Program failed with exit code $LASTEXITCODE" }
 }
-$suffix = if ($Flavor -eq 'Diagnostics') { '-diagnostics' } else { '' }
+# DIAG-GT7-933: a separate optimized sampling build, never used by a packaged Release.
+if ($Flavor -eq 'GpuProfile' -and $Target -ne 'Renderer') { throw 'GpuProfile is renderer-only' }
+$suffix = if ($Flavor -eq 'Diagnostics') { '-diagnostics' } elseif ($Flavor -eq 'GpuProfile') { '-gpu-profile' } else { '' }
 $out = Join-Path (Get-Location) ("artifacts/" + $Target.ToLowerInvariant() + $suffix)
 New-Item -ItemType Directory -Force $out | Out-Null
 if ($Target -eq 'Launcher') {
@@ -122,12 +124,20 @@ if ($Target -eq 'Launcher') {
     if ($rendererIdentity.Count -ne 2 -or $rendererIdentity[1] -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid prepared renderer identity' }
     if ($env:RENDERER_SHA -and $env:RENDERER_SHA -cne $rendererIdentity[1]) { throw 'Prepared renderer revision mismatch' }
     $env:RENDERER_SHA = $rendererIdentity[1]
-    $configuration = if ($Flavor -eq 'Diagnostics') { 'RelWithDebInfo' } else { 'Release' }
+    $configuration = if ($Flavor -ne 'Release') { 'RelWithDebInfo' } else { 'Release' }
     $cmakeArgs = @('-S',$source,'-B',"$source/Build/ci",'-G','Ninja',"-DCMAKE_BUILD_TYPE=$configuration",'-DCMAKE_C_COMPILER=clang-cl','-DCMAKE_CXX_COMPILER=clang-cl','-DCMAKE_LINKER=lld-link','-DHAVE_ENDIAN_H=OFF','-DSHADGT_RYTY_GPU=ON','-DENABLE_DISCORD_RPC=ON','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON')
     if ($Flavor -eq 'Diagnostics') {
         # RelWithDebInfo normally defines NDEBUG. Diagnostics need the optimized,
         # symbolized capture instrumentation guarded by #ifndef NDEBUG.
-        $cmakeArgs += @('-DCMAKE_C_FLAGS_RELWITHDEBINFO=/O2 /Ob2 /Zi /UNDEBUG','-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=/O2 /Ob2 /Zi /UNDEBUG')
+        $cmakeArgs += @('-DSHADGT_GT7_GPU_PROFILE=OFF','-DSHADGT_DIAGNOSTICS=AUTO',
+            '-DCMAKE_C_FLAGS_RELWITHDEBINFO=/O2 /Ob2 /Zi /UNDEBUG','-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=/O2 /Ob2 /Zi /UNDEBUG')
+    } elseif ($Flavor -eq 'GpuProfile') {
+        $cmakeArgs += @('-DSHADGT_DIAGNOSTICS=OFF','-DSHADGT_GT7_GPU_PROFILE=ON',
+            '-DCMAKE_C_FLAGS_RELWITHDEBINFO=/O2 /Ob2 /Zi /DNDEBUG',
+            '-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=/O2 /Ob2 /Zi /DNDEBUG')
+    } else {
+        # Never carry the profiling option across local build-directory reuse.
+        $cmakeArgs += @('-DSHADGT_GT7_GPU_PROFILE=OFF')
     }
     if (!$env:VCINSTALLDIR) {
         $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -174,6 +184,13 @@ if ($Target -eq 'Launcher') {
         $command = $rasterizer[0].command
         if ($command -notmatch '(?:^|\s)(?:/D|-D)NDEBUG(?:\s|$)' -or $command -match '(?:^|\s)/UNDEBUG(?:\s|$)') {
             throw 'Release rasterizer compile command must retain NDEBUG'
+        }
+        if ($Flavor -eq 'GpuProfile') {
+            if ($command -notmatch '(?:^|\s)(?:/D|-D)SHADGT_GT7_GPU_PROFILE(?:\s|$)' -or
+                $command -match '(?:^|\s)(?:/D|-D)SHADGT_DIAGNOSTICS(?:\s|$)' -or
+                $command -notmatch '(?:^|\s)/O2(?:\s|$)') {
+                throw 'Sparse GPU profile must be optimized, with general diagnostics off'
+            }
         }
     }
     $probeSource = @'

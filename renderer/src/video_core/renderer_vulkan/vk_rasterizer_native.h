@@ -310,12 +310,19 @@ private:
         void Clear();
     };
 
+#if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
     /// DIAG-GT7-001 (SHADGT_DIAG_GPU_TIME=1): what the GPU ran between two timestamps of a list.
     struct GpuSegment {
         u32 draws = 0, dispatches = 0, uploads = 0;
         u64 upload_bytes = 0;
         u64 max_groups = 0, max_groups_cs = 0; ///< the largest direct dispatch and its program
         u64 max_prims = 0, max_prims_ps = 0;   ///< the largest draw (indices x instances), its PS
+#ifdef SHADGT_GT7_GPU_PROFILE // DIAG-GT7-933
+        u32 depth_draws = 0, tess_draws = 0, multi_instance = 0, indirect_draws = 0;
+        u32 width = 0, height = 0, layers = 0;
+        u64 max_prims_vs = 0, first_ps = 0, last_ps = 0, last_cs = 0;
+        bool mixed_target = false;
+#endif
     };
     /// DIAG-GT7-001: a list's timestamps (at its start, after each global barrier, at its end).
     struct GpuTiming {
@@ -327,7 +334,13 @@ private:
         double cpu_end_s = 0.0; ///< when the recorder ended it
         std::vector<GpuSegment> segments;
         u64 uploads_at = 0, upload_bytes_at = 0; ///< registry counters at the segment's start
+#ifdef SHADGT_GT7_GPU_PROFILE // DIAG-GT7-933
+        u64 qpc = 0, qpc_frequency = 0, end_frame = 0, timestamp_mask = 0;
+        u32 list_index = 0;
+        bool merged_tail = false;
+#endif
     };
+#endif
     /// OPT-014: what a list bound in one set of its last graphics pipeline layout.
     struct SetMemo {
         bool valid = false;
@@ -482,7 +495,9 @@ private:
         std::vector<std::unique_ptr<Native::Rhi::Buffer>> pooled_snapshots;
         std::vector<std::shared_ptr<Native::RememberedFillReceipt>> remembered_fill_receipts;
         u32 commands = 0;
+#if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
         std::unique_ptr<GpuTiming> gpu_timing; ///< DIAG-GT7-001
+#endif
         /// OPT-014: the sets and push constants this list bound for its last graphics pipeline
         /// layout (a draw binding the same ones binds nothing again).
         vk::PipelineLayout memo_layout{};
@@ -1312,17 +1327,24 @@ private:
     void ResolveUiDisplay(VAddr address, bool keep);
     void SyncUiReads(std::span<const Shader::Info* const> stages);
     void SyncUiRange(VAddr address, u64 size, bool keep);
+#if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
     /// DIAG-GT7-001: GPU timestamps of the main stream's lists.
     static bool GpuTimeOn();
     void GpuTimeBegin(Stream& s);
-    void GpuTimeMark(Stream& s);
+    void GpuTimeMark(Stream& s, bool last = false);
     void GpuTimeEnd(Stream& s, u64 tick);
     void GpuTimeCollect();
     GpuSegment* GpuSeg() {
         auto* t = Ctx().stream.gpu_timing.get();
         return t && !t->segments.empty() ? &t->segments.back() : nullptr;
     }
+#ifdef SHADGT_GT7_GPU_PROFILE // DIAG-GT7-933
+    static constexpr u32 GpuTimeQueries = 128;
+    u64 gpu_profile_collect_frame = ~0ull, gpu_profile_sample_frame = ~0ull;
+    u32 gpu_profile_frame_lists = 0;
+#else
     static constexpr u32 GpuTimeQueries = 1024;
+#endif
     std::deque<std::unique_ptr<GpuTiming>> gpu_timing_pending;
     std::vector<vk::QueryPool> gpu_timing_pools;
     u64 gpu_timing_prev_end = 0;
@@ -1333,6 +1355,7 @@ private:
         u64 lists = 0, slow = 0;
         double busy_ms = 0.0, max_list_ms = 0.0, max_gap_ms = 0.0;
     } gpu_time_stats;
+#endif
     /// OPT-013..015 (SHADGT_NATIVE_REUSE=0 turns them off): work the previous draws of the list
     /// already did is not done again.
     static bool ReuseOn();

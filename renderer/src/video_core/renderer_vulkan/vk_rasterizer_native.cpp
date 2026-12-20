@@ -1026,15 +1026,19 @@ NativeRenderer::~NativeRenderer() {
     for (const auto pool : Ctx().stream.pools) {
         vk_device.destroyDescriptorPool(pool);
     }
+#if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
     for (const auto pool : gpu_timing_pools) { // DIAG-GT7-001
         vk_device.destroyQueryPool(pool);
     }
+#endif
     if (occlusion) { // FIX-SGT-314
         vk_device.destroyQueryPool(occlusion->pool);
     }
+#if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
     for (const auto& timing : gpu_timing_pending) {
         vk_device.destroyQueryPool(timing->pool);
     }
+#endif
     views.clear();
     sampler_lookup.clear(); // FIX-GTS-503: it points into the table
     sampler_stand_in_lines.clear();
