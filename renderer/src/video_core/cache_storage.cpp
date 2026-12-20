@@ -321,7 +321,9 @@ void DataBase::Open() {
                 if (Shader::RelaxedFloat()) {
                     parts += ", relaxed float";
                 }
-                if (Common::Gt7NativeInputsRequested()) { // PERF-GT7-930
+                if (Common::Gt7NativeInputMode() == 2) { // PERF-GT7-931
+                    parts += ", gt7 native inputs v2";
+                } else if (Common::Gt7NativeInputsRequested()) { // PERF-GT7-930
                     parts += ", gt7 native inputs v1";
                 }
                 if (Shader::InterpByAttribute()) {

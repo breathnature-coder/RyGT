@@ -1,15 +1,31 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PERF-GT7-930: opt in per process. The baseline keeps its original stores.
+// PERF-GT7-931: the GT7 Release defaults to the measured D path. E is opt-in.
+// A setting is read only once, before selecting a shader store.
 #pragma once
 
 #include <cstdlib>
+#ifdef RYTY_GPU
+#include "common/game_title.h"
+#endif
 
 namespace Common {
-inline bool Gt7NativeInputsRequested() {
-    static const bool on = [] {
+inline unsigned Gt7NativeInputMode() {
+    static const unsigned mode = [] {
+#ifdef RYTY_GPU
+        if (!IsGt7()) return 0u;
+        constexpr unsigned default_mode = 1u;
+#else
+        constexpr unsigned default_mode = 0u;
+#endif
         const char* value = std::getenv("SHADGT_GT7_NATIVE_INPUTS");
-        return value && value[0] == '1' && value[1] == '\0';
+        if (!value || !*value) return default_mode;
+        if (value[1] != '\0') return 0u;
+        return value[0] == '2' ? 2u : value[0] == '1' ? 1u : 0u;
     }();
-    return on;
+    return mode;
+}
+
+inline bool Gt7NativeInputsRequested() {
+    return Gt7NativeInputMode() != 0;
 }
 } // namespace Common

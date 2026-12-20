@@ -34,6 +34,25 @@ class Checks
         Require(!native.ContainsKey("SHADGT_MANUAL_INTERP") && native["SHADGT_INTERP_BY_ATTRIBUTE"] == "0");
         Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_GT7_NATIVE_INPUTS=0"}, native));
         Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_MANUAL_INTERP=0"}, native));
+#if GT7_EXTENDED_INPUTS
+        // PERF-GT7-931
+        var trial = GT7Lows.ExtendedProfile(true);
+        var reference = GT7Lows.ExtendedProfile(false);
+        Require(trial.Count == reference.Count && trial.Keys.Where(k => trial[k] != reference[k]).Single() == "SHADGT_GT7_NATIVE_INPUTS");
+        Require(trial["SHADGT_GT7_NATIVE_INPUTS"] == "2" && reference["SHADGT_GT7_NATIVE_INPUTS"] == "1");
+        Require(GT7Lows.CaptureSeconds == 90 && trial["SHADGT_NATIVE_PREPARE"] == "0");
+#endif
+#if GT7_LONG_CAPTURE
+        var late = new List<Sample>();
+        for (int second = 0; second < 90; ++second)
+        {
+            int fps = second >= 86 ? 45 : 60;
+            for (int j = 1; j <= fps; ++j)
+                late.Add(new Sample { End = second * 1000 + 1000.0 * j / fps, Ms = 1000.0 / fps });
+        }
+        Require(GT7Lows.WorstStart(late) == 87);
+        Require(GT7Lows.Slice(late, 61, 90).Count == 1740);
+#endif
         var track = new List<Sample>();
         for (int i = 0; i < 30; i++)
         {
@@ -79,7 +98,7 @@ class Checks
         Require(GT7Lows.SettingsLabel("{\"GPU\":{\"ps4_pro_mode\":\"=wrong\"}}").StartsWith("unrecognized_"));
         var args = GT7Lows.Arguments(77, "test", "A B.csv");
         Require(args.Contains("--process_id 77 ") && args.Contains("--no_track_input ") &&
-            args.Contains("--timed 30 ") && !args.Contains("--restart_as_admin"));
+            args.Contains("--timed " + GT7Lows.CaptureSeconds + " ") && !args.Contains("--restart_as_admin"));
         // Replay the failed session and inspect launch requests without invoking UAC on CI.
         const string denied = "warning: PresentMon requires elevated privilege\r\nerror: failed to start trace session: access denied.\r\n";
         Require(GT7Lows.NeedsConsent(6, denied, false));
@@ -102,13 +121,23 @@ class Checks
                 "GT7.exe,11,0x22,1000,4,2,0.2", "GT7.exe,77,0x22,800,4,2,0.2"
             };
             string fast = "GT7.exe,77,0x22,16.6666666667,12.5,2,0.2";
-            lines.AddRange(Enumerable.Repeat(fast, 1800));
+            int expected = GT7Lows.CaptureSeconds * 60;
+#if GT7_LONG_CAPTURE
+            Require(args.Contains("--timed 90 ") && retry.Arguments.Contains("--timed 90 "));
+            File.WriteAllLines(csv, lines.Concat(Enumerable.Repeat(fast, 1800)));
+            Reject<InvalidDataException>(() => Sample.Read(csv, 77));
+            File.WriteAllLines(csv, lines.Concat(Enumerable.Repeat(fast, expected - 3)));
+            Require(Sample.Read(csv, 77).Count == expected - 3);
+            File.WriteAllLines(csv, lines.Concat(Enumerable.Repeat(fast, expected + 3)));
+            Require(Sample.Read(csv, 77).Count == expected);
+#endif
+            lines.AddRange(Enumerable.Repeat(fast, expected));
             File.WriteAllLines(csv, lines, Encoding.UTF8);
             var rows = Sample.Read(csv, 77);
             var s = new Stats(rows);
-            Require(s.N == 1800 && s.Slow50 == 0 && Math.Abs(s.Fps - 60) < .001);
+            Require(s.N == expected && s.Slow50 == 0 && Math.Abs(s.Fps - 60) < .001);
             Require(Math.Abs(s.Low - 60) < .001 && Math.Abs(s.Half - 60) < .001);
-            Require(s.GpuN == 1800 && Math.Abs(s.Gpu - 12.5) < .001 && double.IsNaN(s.SlowGpu));
+            Require(s.GpuN == expected && Math.Abs(s.Gpu - 12.5) < .001 && double.IsNaN(s.SlowGpu));
             rows[100].Ms = 25; rows[101].Ms = 30; rows[103].Ms = 24;
             rows[102].Ms = 20; rows[107].Ms = 1000.0 / 55;
             s = new Stats(rows);
@@ -123,6 +152,12 @@ class Checks
             Require(output.Count(line => line.Contains(",worst4s-")) == 2);
 #elif GT7_CONSTANTS
             Require(output.Count(line => line.Contains(",s15-s20,")) == 2);
+#endif
+#if GT7_LONG_CAPTURE
+            foreach (string interval in new [] {"s1-s30","s31-s60","s61-s90"})
+                Require(output.Count(line => line.Contains("," + interval + ",1800,")) == 2);
+            Require(output.Count(line => line.Contains(",s90,")) == 2);
+            Require(!output.Any(line => line.Contains(",s91,")));
 #endif
             Require(output.All(line => line.Split(',').Length == output[0].Split(',').Length));
             Require(output.Count(line => line.Contains(",total,")) == 2 && output.Count(line => line.StartsWith("run,")) == 1);

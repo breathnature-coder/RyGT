@@ -1,0 +1,132 @@
+# PERF-GT7-931: Blue Moon Bay, 90-second D/E and a companion for the previous D binary.
+name: GT7 Pro 4K TV Release E and 90s capture
+on:
+  push:
+    branches: [perf/gt7-4ktv-gpu-e]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  host-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check the default and explicit overrides in fresh processes
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          g++ -std=c++20 -Wall -Wextra -Werror -O2 -I renderer/src \
+              renderer/ryty_gpu/tests/gt7_lds_policy_test.cpp -o /tmp/gt7_lds_test
+          env -u SHADGT_TESS_LDS_EMULATION /tmp/gt7_lds_test 0
+          SHADGT_TESS_LDS_EMULATION='' /tmp/gt7_lds_test 0
+          for mode in 0 1 2; do
+            SHADGT_TESS_LDS_EMULATION="$mode" /tmp/gt7_lds_test "$mode"
+          done
+      - name: Exercise exact matches, guarded faults, collisions and retirement
+        run: |
+          set -euo pipefail
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -I renderer/src renderer/ryty_gpu/tests/gt7_constant_reuse_test.cpp -o /tmp/gt7_reuse
+          /tmp/gt7_reuse
+          g++ -std=c++20 -O1 -fno-omit-frame-pointer -no-pie -fsanitize=address,undefined -I renderer/src renderer/ryty_gpu/tests/gt7_constant_reuse_test.cpp -o /tmp/gt7_sanitize
+          /tmp/gt7_sanitize
+      - name: Check GT7 interpolation graphs, negative cases and overrides
+        run: |
+          set -euo pipefail
+          for mode in '-O2' '-O1 -fsanitize=address,undefined -no-pie -fno-omit-frame-pointer'; do
+              g++ -std=c++20 $mode -Wall -Wextra -Werror -I renderer/src renderer/ryty_gpu/tests/gt7_native_inputs_test.cpp -o /tmp/gt7_native_test
+              env -u SHADGT_GT7_NATIVE_INPUTS /tmp/gt7_native_test 0
+              SHADGT_GT7_NATIVE_INPUTS=0 /tmp/gt7_native_test 0
+              SHADGT_GT7_NATIVE_INPUTS=1 /tmp/gt7_native_test 1
+              SHADGT_GT7_NATIVE_INPUTS=2 /tmp/gt7_native_test 2
+              SHADGT_GT7_NATIVE_INPUTS=10 /tmp/gt7_native_test 0
+          done
+          g++ -std=c++20 -O2 -DRYTY_GPU -DGT7_TEST_TITLE -Wall -Wextra -Werror -I renderer/src renderer/ryty_gpu/tests/gt7_native_inputs_test.cpp -o /tmp/gt7_gate
+          env -u SHADGT_GT7_NATIVE_INPUTS SHADGT_GAME=gt7 /tmp/gt7_gate 1
+          SHADGT_GAME=gt7 SHADGT_GT7_NATIVE_INPUTS=0 /tmp/gt7_gate 0
+          SHADGT_GAME=gt7 SHADGT_GT7_NATIVE_INPUTS=2 /tmp/gt7_gate 2
+          SHADGT_GAME=gts SHADGT_GT7_NATIVE_INPUTS=2 /tmp/gt7_gate 0
+  windows-d90:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test a full 90-second Windows trace for the existing D release
+        shell: pwsh
+        working-directory: tools/gt7-lows
+        run: ./build-90.ps1 -Variant D90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: GT7-D90-${{ github.sha }}
+          path: tools/gt7-lows/dist/
+          if-no-files-found: error
+          retention-days: 30
+  windows-renderer:
+    needs: host-test
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      RENDERER_SHA: ${{ github.sha }}
+      RYGT_CODESIGN: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build and identify the exact fork renderer
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((& git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Source mismatch' }
+          git config core.longpaths true
+          . ./ci/setup-hosted-windows.ps1
+          & ./ci/build-windows.ps1 -Target Renderer -Flavor Release
+          $renderer = 'artifacts/renderer/libSceVideoOut.prx'
+          if (!(Test-Path $renderer -PathType Leaf)) { throw 'Renderer not built' }
+          if ((Get-Content -Raw artifacts/renderer/RYGT-COMMIT.txt).Trim() -cne $env:GITHUB_SHA) {
+              throw 'Renderer commit mismatch'
+          }
+          New-Item -ItemType Directory -Force artifacts/ps4pro | Out-Null
+          Copy-Item $renderer artifacts/ps4pro/libSceVideoOut.prx
+          # FIX-SGT-924: ship the cold-cache warning and rollback steps with the binary.
+          Copy-Item docs/gt7-4ktv-gpu-e.md artifacts/ps4pro/README.md
+          if (-not (Select-String -SimpleMatch 'user_dir.parent_path() / "shaders-4ktv"' -Quiet -Path renderer/src/common/path_util.cpp)) {
+              throw 'Missing isolated cache path'
+          }
+          if (-not (Select-String -SimpleMatch 'user_dir.parent_path() / "shaders-4ktv-d"' -Quiet -Path renderer/src/common/path_util.cpp)) {
+              throw 'Missing separate D cache'
+          }
+          if (-not (Select-String -SimpleMatch 'user_dir.parent_path() / "shaders-4ktv-e"' -Quiet -Path renderer/src/common/path_util.cpp)) {
+              throw 'Missing E cache'
+          }
+          $hash = (Get-FileHash $renderer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  libSceVideoOut.prx" | Set-Content artifacts/ps4pro/SHA256SUMS.txt
+          @{
+              repository = $env:GITHUB_REPOSITORY
+              commit = $env:GITHUB_SHA
+              release_ancestor = 'rygt-2026-12-03'
+              renderer_base = '2ce636b5e5dab2e81366f4517dc40c6a950d4877'
+              flavor = 'Release'
+              sha256 = $hash
+          } | ConvertTo-Json | Set-Content artifacts/ps4pro/BUILD-INFO.json
+      - name: Pin and check the 90-second D/E tool with this exact PRX
+        working-directory: source/tools/gt7-lows
+        shell: pwsh
+        run: ./build-90.ps1 -Variant E
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: GT7-4KTV-Release-E-${{ github.sha }}
+          path: source/artifacts/ps4pro/
+          if-no-files-found: error
+          retention-days: 30

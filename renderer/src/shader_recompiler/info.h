@@ -202,6 +202,7 @@ struct Info : InfoPersistent {
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
     u32 gt7_sample0_inputs{}; // PERF-GT7-930: transient mask for SPIR-V emission only
+    u32 gt7_centroid_inputs{}; // PERF-GT7-931: explicit centroid, not pixel centre
 
     Info() = default;
     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)

@@ -126,10 +126,20 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
         const auto& param{ctx.input_params.at(param_index)};
         // PERF-GT7-930: a checkerboard input keeps the original quad-dependent
         // sample 0 offset. No Sample decoration or per-sample invocation.
-        if ((ctx.info.gt7_sample0_inputs & (u32{1} << param_index)) &&
-            Sirit::ValidId(ctx.sample_table_offset)) {
-            const auto value = ctx.OpInterpolateAtOffset(ctx.F32[param.num_components], param.id,
-                                                          ctx.sample_table_offset);
+        const auto bit = u32{1} << param_index;
+        const bool centroid = (ctx.info.gt7_centroid_inputs & bit) != 0;
+        if (centroid || ((ctx.info.gt7_sample0_inputs & bit) &&
+                         Sirit::ValidId(ctx.sample_table_offset))) {
+            // PERF-GT7-931: one vector per source location and SPIR-V block. The
+            // checkerboard offset and the centroid use distinct instructions.
+            const auto emit = [&] {
+                const auto type = ctx.F32[param.num_components];
+                return centroid ? ctx.OpInterpolateAtCentroid(type, param.id)
+                                : ctx.OpInterpolateAtOffset(type, param.id, ctx.sample_table_offset);
+            };
+            const auto value = ctx.profile.gt7_extended_inputs
+                ? ctx.gt7_input_vectors[param_index].Get(ctx.last_label.value, emit)
+                : emit();
             return param.num_components == 1 ? value
                                              : ctx.OpCompositeExtract(ctx.F32[1], value, comp);
         }

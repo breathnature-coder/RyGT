@@ -29,12 +29,14 @@ namespace Shader {
 // PERF-GT7-930: choose hardware interpolation only after the original P1/P2
 // operations and all uses of their inputs are known. A raw vertex read, a mixed
 // qualifier or an aliased location leaves every channel on the original path.
-static void LowerGt7Inputs(IR::Program& program, const RuntimeInfo& runtime) {
+static void LowerGt7Inputs(IR::Program& program, const RuntimeInfo& runtime, bool extended) {
     using namespace Gt7Inputs;
     auto& info = program.info;
     const auto& fs = runtime.hw.fs;
-    if (fs.single_sample_barycentric || fs.clip_distance_emulation ||
-        fs.num_inputs > IR::NumParams || (!fs.PixelRate() && fs.num_samples != 1)) {
+    // PERF-GT7-931: exclude the injected clip plane, not the whole shader.
+    const u32 guest_count = GuestInputs(fs.num_inputs, fs.clip_distance_emulation, extended);
+    if (!guest_count || fs.single_sample_barycentric ||
+        (!fs.PixelRate() && fs.num_samples != 1)) {
         return;
     }
     const bool sample0 = fs.PixelRate() && fs.SampleTable() &&
@@ -59,7 +61,7 @@ static void LowerGt7Inputs(IR::Program& program, const RuntimeInfo& runtime) {
                 continue;
             }
             if (op != IR::Opcode::FPFma32) continue;
-            const auto site = Match(inst);
+            const auto site = Match(inst, extended);
             if (site == Site::None) continue;
             auto* base = inst.Arg(2).Inst()->Arg(2).Inst();
             const u32 index = u32(base->Arg(0).Attribute()) - u32(IR::Attribute::Param0);
@@ -68,7 +70,7 @@ static void LowerGt7Inputs(IR::Program& program, const RuntimeInfo& runtime) {
         }
     }
     if (candidates.empty()) return;
-    for (u32 n = 0; n < fs.num_inputs; ++n) {
+    for (u32 n = 0; n < guest_count; ++n) {
         const auto& input = fs.inputs[n];
         usage[n].reject |= input.is_default || input.is_flat ||
                            info.fs_interpolation[n].primary != Qualifier::PerVertex;
@@ -80,13 +82,17 @@ static void LowerGt7Inputs(IR::Program& program, const RuntimeInfo& runtime) {
     }
     bool changed = false;
     for (const auto& [result, base, n] : candidates) {
-        if (n >= fs.num_inputs || !usage[n].Eligible(sample0)) continue;
+        if (n >= guest_count || !usage[n].Eligible(sample0, extended)) continue;
         result->ClearArgs();
         result->ReplaceOpcode(IR::Opcode::GetAttribute);
         result->SetArg(0, base->Arg(0));
         result->SetArg(1, base->Arg(1));
         result->SetArg(2, base->Arg(2));
-        info.fs_interpolation[n] = {Qualifier::Smooth, Qualifier::None};
+        // PERF-GT7-931: preserve linear interpolation and use explicit centroid reads.
+        const auto primary = usage[n].site == Site::LinearCentre ? Qualifier::NoPerspective
+                                                                  : Qualifier::Smooth;
+        info.fs_interpolation[n] = {primary, Qualifier::None};
+        if (usage[n].site == Site::Centroid) info.gt7_centroid_inputs |= u32{1} << n;
         if (usage[n].site == Site::Sample0) {
             info.gt7_sample0_inputs |= u32{1} << n;
             // Retain the sample-table dependency for pipeline selection and
@@ -618,7 +624,7 @@ IR::Program TranslateProgramBack(FrontendHandle state) {
         profile.supports_fragment_shader_barycentric &&
         !profile.supports_amd_shader_explicit_vertex_parameter &&
         runtime_info.hw_stage == HwStage::Fragment && runtime_info.sw_stage == SwStage::Fragment) {
-        LowerGt7Inputs(program, runtime_info);
+        LowerGt7Inputs(program, runtime_info, profile.gt7_extended_inputs);
     }
     Shader::Optimization::CollectShaderInfoPass(program, profile);
 #ifndef NDEBUG

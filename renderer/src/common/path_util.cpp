@@ -158,7 +158,9 @@ static auto UserPaths = [] {
     // FIX-SGT-924: keep the test renderer's packed stores and pruning away from the
     // December 3 / phase-21 loose files. Keep the same parent for game detection.
     // PERF-GT7-930: keep a cold D cache separate from the existing C cache.
-    if (Common::Gt7NativeInputsRequested()) {
+    if (Common::Gt7NativeInputMode() == 2) { // PERF-GT7-931
+        create_path(PathType::CacheDir, user_dir.parent_path() / "shaders-4ktv-e");
+    } else if (Common::Gt7NativeInputsRequested()) {
         create_path(PathType::CacheDir, user_dir.parent_path() / "shaders-4ktv-d");
     } else {
         create_path(PathType::CacheDir, user_dir.parent_path() / "shaders-4ktv");

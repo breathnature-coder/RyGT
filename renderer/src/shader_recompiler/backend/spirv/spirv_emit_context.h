@@ -12,6 +12,7 @@
 #include <sirit/sirit.h>
 
 #include "shader_recompiler/backend/bindings.h"
+#include "shader_recompiler/gt7_native_inputs.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/value.h"
 #include "shader_recompiler/profile.h"
@@ -430,6 +431,8 @@ public:
     Id input_attr_array;
     Id output_attr_array;
     std::array<SpirvAttribute, IR::NumParams> input_params{};
+    // PERF-GT7-931: each accepted location has exactly one proven interpolation site.
+    std::array<Gt7Inputs::BlockVector<Id>, IR::NumParams> gt7_input_vectors{};
     std::array<SpirvAttribute, IR::NumParams> output_params{};
     std::array<SpirvAttribute, IR::NumRenderTargets> frag_outputs{};
 

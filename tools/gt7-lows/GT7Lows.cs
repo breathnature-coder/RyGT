@@ -37,12 +37,21 @@ internal static class GT7Lows
         // Keep C's warm store by accepting the original default instead.
         return options;
     }
+#if GT7_EXTENDED_INPUTS
+    // PERF-GT7-931: E and D differ only in the shader input mode.
+    internal static Dictionary<string,string> ExtendedProfile(bool enable)
+    {
+        var options = InputProfile(true);
+        if (enable) options["SHADGT_GT7_NATIVE_INPUTS"] = "2";
+        return options;
+    }
+#endif
     internal static int WorstStart(List<Sample> frames)
     {
-        // Start at a whole-second boundary. Keep the last bucket for a 29.9 s trace.
+        // Whole-second start, allowing a partial final bucket at capture end.
         int best = 0;
         double worst = double.PositiveInfinity;
-        for (int s = 0; s <= 26; ++s)
+        for (int s = 0; s <= CaptureSeconds - 4; ++s)
         {
             var part = Slice(frames, s + 1, s + 4);
             double duration = part.Sum(f => f.Ms);
@@ -63,6 +72,12 @@ internal static class GT7Lows
     }
 #else
     const string Release = "7c06119b3ef3ef79f2f7ab13fdb73b958bd15e87aacb756fac0be94d90eca46b";
+#endif
+    // PERF-GT7-931: PresentMon and validation use the same duration.
+#if GT7_LONG_CAPTURE
+    internal const int CaptureSeconds = 90;
+#else
+    internal const int CaptureSeconds = 30;
 #endif
     const string Launcher = "RyGTLauncher.exe";
     static readonly string Home = AppDomain.CurrentDomain.BaseDirectory;
@@ -114,7 +129,7 @@ internal static class GT7Lows
             throw new FileNotFoundException("请将工具目录放在 RyGTLauncher.exe 旁边。");
         if (Hash(Path.Combine(Root, "libs", "libSceVideoOut.prx")) != Release)
 #if GT7_CONSTANTS
-            throw new InvalidOperationException("请安装本包自带的 Release 渲染器。两个对照组共用同一个文件。");
+            throw new InvalidOperationException("当前 PRX 与本工具指定的版本不符。请核对工具目录、渲染器版本和随附说明。");
 #else
             throw new InvalidOperationException("渲染器与 Release 64963289 不匹配。请确认已换回性能版。");
 #endif
@@ -170,7 +185,7 @@ internal static class GT7Lows
     internal static string Arguments(int pid, string code, string file)
     {
         return "--process_id " + pid + " --session_name RyGT_" + code +
-            " --hotkey CTRL+F7 --timed 30 --terminate_after_timed --terminate_on_proc_exit" +
+            " --hotkey CTRL+F7 --timed " + CaptureSeconds.ToString(Sample.Inv) + " --terminate_after_timed --terminate_on_proc_exit" +
             " --no_console_stats --no_track_input --output_file \"" + file + "\"";
     }
     // FIX-GT7-928: 6 can also mean a session name collision or a bad path.
@@ -198,7 +213,7 @@ internal static class GT7Lows
             {
                 if (p == null) throw new InvalidOperationException("Windows 未返回采样进程，请确认权限。");
                 if (!p.WaitForExit(1200))
-                    Console.WriteLine("PresentMon 正在运行。预热后在看台前只按一次 Ctrl+F7，继续驾驶 32 秒。");
+                    Console.WriteLine("PresentMon 正在运行。预热后只按一次 Ctrl+F7，采样 {0} 秒，继续驾驶至少 {1} 秒。", CaptureSeconds, CaptureSeconds + 2);
                 if (info.RedirectStandardError) error = p.StandardError.ReadToEnd();
                 p.WaitForExit();
                 return p.ExitCode;
@@ -265,7 +280,8 @@ internal static class GT7Lows
             if (rows.Count == 0) return;
             var s = new Stats(rows);
             lines.Add(string.Join(",", stamp, arm, label, scope, s.Values()));
-            if (scope == "total" || scope == "first10s" || scope == "s15-s20" || scope.StartsWith("worst4s-") || scope == "s27-s30")
+            if (scope == "s1-s30" || scope == "s31-s60" || scope == "s61-s90" ||
+                scope == "total" || scope == "first10s" || scope == "s15-s20" || scope.StartsWith("worst4s-") || scope == "s27-s30")
                 Console.WriteLine("{0}  平均 {1:F2} FPS   1% Low {2:F2}   超过 20 ms 共 {3} 帧   最长连续 {4:F0} ms",
                                   scope, s.Fps, s.Low, s.Slow50, s.Longest);
         };
@@ -275,6 +291,12 @@ internal static class GT7Lows
         // PERF-GT7-930: fixed Blue Moon Bay segments plus the lowest rolling four buckets.
         add("s1-s4", Slice(frames, 1, 4));
         add("s27-s30", Slice(frames, 27, 30));
+#if GT7_LONG_CAPTURE
+        // PERF-GT7-931: use the first segment to compare against old captures.
+        add("s1-s30", Slice(frames, 1, 30));
+        add("s31-s60", Slice(frames, 31, 60));
+        add("s61-s90", Slice(frames, 61, 90));
+#endif
         int first = WorstStart(frames);
         if (first > 0) add("worst4s-s" + first + "-s" + (first + 3), Slice(frames, first, first + 3));
 #elif GT7_CONSTANTS
@@ -290,8 +312,14 @@ internal static class GT7Lows
     {
         if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("请以普通用户启动，避免游戏继承管理员权限。");
-#if GT7_NATIVE_INPUTS
-        Console.WriteLine("GT7  |  Release D  |  蓝月湾 30 秒对照  |  930");
+#if GT7_EXTENDED_INPUTS
+        Console.WriteLine("GT7  |  Release E  |  蓝月湾 90 秒对照  |  931");
+        Console.WriteLine("D  已实测路径并采样       E  扩展硬件插值并采样");
+        Console.WriteLine("P  仅试跑 E，不采样       R  补采运行中的游戏，组别标为 R");
+        Console.WriteLine("D 和 E 均保留 4K TV、1.3 倍模型细节距离和比赛动态模糊。比赛 60 帧，请关闭所有插帧。");
+        Console.WriteLine("E 使用独立缓存，先预热再采样。只有 PresentMon 可能请求 Windows 授权。");
+#elif GT7_NATIVE_INPUTS
+        Console.WriteLine("GT7  |  Release D  |  蓝月湾 {0} 秒对照", CaptureSeconds);
         Console.WriteLine("D  新插值路径并采样       C  原插值路径并采样");
         Console.WriteLine("P  试跑 D，不采样         R  补采当前游戏，组别标为 R");
         Console.WriteLine("保持 4K TV 棋盘格、1.3 倍模型细节距离与比赛动态模糊，比赛 60 帧，关闭所有插帧。");
@@ -316,7 +344,11 @@ internal static class GT7Lows
             using (var game = Game()) Capture(game, "R");
             return;
         }
-#if GT7_NATIVE_INPUTS
+#if GT7_EXTENDED_INPUTS
+        if (key != ConsoleKey.D && key != ConsoleKey.E && key != ConsoleKey.P) return;
+        string arm = key == ConsoleKey.D ? "D" : "E";
+        var options = ExtendedProfile(arm == "E");
+#elif GT7_NATIVE_INPUTS
         if (key != ConsoleKey.C && key != ConsoleKey.D && key != ConsoleKey.P) return;
         string arm = key == ConsoleKey.C ? "C" : "D";
         var options = InputProfile(arm == "D");

@@ -59,8 +59,15 @@ internal sealed class Sample
             throw new InvalidDataException("存在多个活跃交换链，请关闭额外叠加层再测。");
         double t = 0;
         foreach (var r in rows) r.End = t += r.Ms;
-        if (t < 29000 || t > 31000)
-            throw new InvalidDataException("采样时长异常，原始文件已保留。请只按一次热键，保持驾驶 30 秒。");
+        // PERF-GT7-931: a truncated legacy trace must not pass as a 90-second run.
+        double target = GT7Lows.CaptureSeconds * 1000.0;
+        if (Math.Abs(t - target) > 1000)
+            throw new InvalidDataException("采样时长异常，原始文件已保留。请只按一次热键，持续驾驶 " + GT7Lows.CaptureSeconds + " 秒。");
+        // Exclude end-of-session spillover, keeping raw rows in the original file.
+        rows.RemoveAll(r => r.End > target + 0.001);
+        if (rows.Count == 0 || rows[rows.Count - 1].End < target - 1000)
+            throw new InvalidDataException("有效采样时长不足，原始文件已保留。");
+        foreach (var row in rows) row.End = Math.Min(target, Math.Round(row.End, 3));
         return rows;
     }
 }

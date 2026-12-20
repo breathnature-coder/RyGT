@@ -7,10 +7,17 @@
 #include <cmath>
 #include <random>
 
+// PERF-GT7-931: exercise the production title gate without linking the runtime.
+#if defined(RYTY_GPU) && defined(GT7_TEST_TITLE)
+Common::GameTitle Common::CurrentGameTitle() {
+    return LauncherGameTitle().value_or(GameTitle::GtSport);
+}
+#endif
+
 namespace {
 using namespace Shader::Gt7Inputs;
 enum class Op { GetAttribute, FPSub32, FPFma32, Other };
-enum class Attr { Param0, Param1, Param31 = 31, BaryCoordSmooth, BaryCoordSmoothSample, Flat };
+enum class Attr { Param0, Param1, Param31 = 31, BaryCoordSmooth, BaryCoordSmoothSample, BaryCoordSmoothCentroid, BaryCoordNoPersp, Flat };
 struct Node;
 struct ArgValue {
     Node* node{};
@@ -54,7 +61,34 @@ struct Pair {
 } // namespace
 
 int main(int argc, char** argv) {
-    assert(argc == 2 && Common::Gt7NativeInputsRequested() == (argv[1][0] == '1'));
+    assert(argc == 2 && Common::Gt7NativeInputMode() == unsigned(argv[1][0] - '0'));
+    assert(Common::Gt7NativeInputsRequested() == (argv[1][0] != '0'));
+    assert(GuestInputs(0, true, true) == 0 && GuestInputs(33, false, true) == 0);
+    assert(GuestInputs(32, true, true) == 31 && GuestInputs(32, true, false) == 0);
+    assert(GuestInputs(32, false, false) == 32 && GuestInputs(1, true, true) == 0);
+    Pair extra;
+    extra.i.args[0].attr = extra.j.args[0].attr = Attr::BaryCoordSmoothCentroid;
+    assert(Match(extra.p2) == Site::None && Match(extra.p2, true) == Site::Centroid);
+    extra.i.args[0].attr = Attr::BaryCoordNoPersp;
+    assert(Match(extra.p2, true) == Site::None);
+    extra.j.args[0].attr = Attr::BaryCoordNoPersp;
+    assert(Match(extra.p2) == Site::None && Match(extra.p2, true) == Site::LinearCentre);
+    ++extra.d.uses;
+    assert(Match(extra.p2, true) == Site::None);
+    Coverage mixed_sites;
+    mixed_sites.reads = 4;
+    mixed_sites.Add(Site::Centroid);
+    assert(mixed_sites.Eligible(false, true) && !mixed_sites.Eligible(false));
+    mixed_sites.reads += 4;
+    mixed_sites.Add(Site::Centre);
+    assert(!mixed_sites.Eligible(true, true));
+    BlockVector<int> vector, another;
+    int count = 0;
+    const auto emit = [&] { return ++count; };
+    for (int channel = 0; channel < 4; ++channel) assert(vector.Get(7, emit) == 1);
+    assert(another.Get(7, emit) == 2 && vector.Get(7, emit) == 1);
+    assert(vector.Get(8, emit) == 3 && vector.Get(7, emit) == 4);
+    assert(vector.Get(0, emit) == 5 && vector.Get(0, emit) == 6);
     Pair pair;
     assert(Match(pair.p2) == Site::Centre);
     pair.i.args[0].attr = pair.j.args[0].attr = Attr::BaryCoordSmoothSample;

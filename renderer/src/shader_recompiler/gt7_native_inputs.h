@@ -7,7 +7,33 @@
 
 namespace Shader::Gt7Inputs {
 
-enum class Site { None, Centre, Sample0 };
+// PERF-GT7-931: do not collapse different interpolation sites or qualifiers.
+enum class Site { None, Centre, Sample0, Centroid, LinearCentre };
+
+// The emitter sometimes splits a single IR block into multiple SPIR-V labels.
+// Limit reuse to the exact defining label, never a predecessor or sibling.
+template <typename Id>
+struct BlockVector {
+    std::uint32_t label{};
+    Id value{};
+
+    template <class Emit>
+    Id Get(std::uint32_t current, Emit emit) {
+        if (!current) return emit();
+        if (label != current) {
+            value = emit();
+            label = current;
+        }
+        return value;
+    }
+};
+
+// The synthetic clip-distance input is appended to the fragment input list
+// and belongs to the clip test. It must never be considered a guest varying.
+constexpr unsigned GuestInputs(unsigned count, bool clip, bool extended) {
+    if (count > 32 || !count || (clip && !extended)) return 0;
+    return count - unsigned(clip);
+}
 
 struct Coverage {
     unsigned reads{};
@@ -21,16 +47,17 @@ struct Coverage {
         covered += 4; // P0, P1 and a distinct P0, P2 in the translator
     }
 
-    bool Eligible(bool sample0) const {
+    bool Eligible(bool sample0, bool extended = false) const {
         return !reject && reads != 0 && reads == covered &&
-               (site == Site::Centre || (site == Site::Sample0 && sample0));
+               (site == Site::Centre || (site == Site::Sample0 && sample0) ||
+                (extended && (site == Site::Centroid || site == Site::LinearCentre)));
     }
 };
 
 // Inst exposes the shader IR's read-only instruction interface. Keeping this
 // recognizer independent from the emitter allows negative tests on host builds.
 template <typename Inst>
-Site Match(const Inst& root) {
+Site Match(const Inst& root, bool extended = false) {
     using Op = decltype(root.GetOpcode());
     using Attr = decltype(root.Arg(0).Attribute());
     if (root.GetOpcode() != Op::FPFma32) return Site::None;
@@ -48,9 +75,12 @@ Site Match(const Inst& root) {
         i->Arg(1).U32() != 0 || j->Arg(1).U32() != 1 ||
         i->Arg(2).U32() || j->Arg(2).U32()) return Site::None;
     const auto coord = i->Arg(0).Attribute();
-    if (coord != Attr::BaryCoordSmooth && coord != Attr::BaryCoordSmoothSample) {
-        return Site::None;
-    }
+    Site site = Site::None;
+    if (coord == Attr::BaryCoordSmooth) site = Site::Centre;
+    if (coord == Attr::BaryCoordSmoothSample) site = Site::Sample0;
+    if (extended && coord == Attr::BaryCoordSmoothCentroid) site = Site::Centroid;
+    if (extended && coord == Attr::BaryCoordNoPersp) site = Site::LinearCentre;
+    if (site == Site::None) return site;
     auto* base = first->Arg(2).TryInst();
     if (!base || base->GetOpcode() != Op::GetAttribute || dx->Arg(1).TryInst() != base) {
         return Site::None;
@@ -68,6 +98,6 @@ Site Match(const Inst& root) {
         !read(dy->Arg(0).TryInst(), 2, 1) || !read(dy->Arg(1).TryInst(), 0, 1)) {
         return Site::None;
     }
-    return coord == Attr::BaryCoordSmooth ? Site::Centre : Site::Sample0;
+    return site;
 }
 } // namespace Shader::Gt7Inputs
