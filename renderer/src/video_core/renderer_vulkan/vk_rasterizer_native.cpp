@@ -1035,9 +1035,15 @@ NativeRenderer::~NativeRenderer() {
         vk_device.destroyQueryPool(occlusion->pool);
     }
 #if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
+#ifdef SHADGT_GT7_GPU_PROFILE
+    // DIAG-GT7-934: each frame owns one pool; lists are non-owning ranges.
+    if (gpu_profile_active && gpu_profile_active->pool) vk_device.destroyQueryPool(gpu_profile_active->pool);
+    for (const auto& batch : gpu_profile_pending) vk_device.destroyQueryPool(batch->pool);
+#else
     for (const auto& timing : gpu_timing_pending) {
         vk_device.destroyQueryPool(timing->pool);
     }
+#endif
 #endif
     views.clear();
     sampler_lookup.clear(); // FIX-GTS-503: it points into the table

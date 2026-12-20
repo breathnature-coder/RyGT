@@ -1,5 +1,5 @@
 # PERF-GT7-931: one timed helper build for the previous D and the new E renderer.
-param([Parameter(Mandatory=$true)][ValidateSet('D90','E','F','G')][string]$Variant)
+param([Parameter(Mandatory=$true)][ValidateSet('D90','E','F','G','G2')][string]$Variant)
 $ErrorActionPreference = 'Stop'
 if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Wrong checkout' }
 # FIX-GT7-927: freeze GitHub's verified v2.6.1 x64 asset digest.
@@ -10,9 +10,9 @@ $dir = "dist/$tool"
 $defines = 'GT7_CONSTANTS,GT7_NATIVE_INPUTS,GT7_LONG_CAPTURE'
 if ($Variant -eq 'E') { $defines += ',GT7_EXTENDED_INPUTS' }
 # PERF-GT7-932: same capture duration and pinned PresentMon as D90/E.
-if ($Variant -in @('F','G')) { $defines += ',GT7_TESS_FRAGMENT' }
+if ($Variant -in @('F','G','G2')) { $defines += ',GT7_TESS_FRAGMENT' }
 # DIAG-GT7-933: same pinning, distinct build and QPC columns.
-if ($Variant -eq 'G') { $defines += ',GT7_PASS_PROFILE' }
+if ($Variant -in @('G','G2')) { $defines += ',GT7_PASS_PROFILE' }
 New-Item -ItemType Directory -Force $dir | Out-Null
 function Get-Verified([string]$url, [string]$file, [string]$expected) {
     Invoke-WebRequest -Uri $url -OutFile "$dir/$file" -MaximumRetryCount 2

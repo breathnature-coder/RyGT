@@ -42,7 +42,7 @@ void NativeRenderer::Splice(std::source_location where) {
     }
     const bool wrapped = s.wrapped_list != nullptr; // FIX-188: Intel Arc (#65)
 #if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
-    GpuTimeEnd(s, r.scheduler.CurrentTick()); // DIAG-GT7-001
+    GpuTimeEnd(s, std::max(boundary_signal, r.scheduler.CurrentTick())); // DIAG-GT7-934: safe last submission tick
 #endif
     if (!wrapped) {
         s.list->End();
@@ -349,6 +349,10 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
         center_wide_menu |= title;
     }
     ++frame;
+#ifdef SHADGT_GT7_GPU_PROFILE
+    // DIAG-GT7-934: a list open across this boundary is not a complete new-frame sample.
+    if (GpuTimeOn()) gpu_profile_started_open = Ctx().stream.list != nullptr;
+#endif
     BufferOrderFrame(); // PERF-SGT-120
     TrimIdleChunks();
     {

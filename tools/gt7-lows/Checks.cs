@@ -54,6 +54,12 @@ class Checks
         Require(sparse["SHADGT_DIAG_GT7_PASS_PROFILE"] == "1" && noProbe["SHADGT_DIAG_GT7_PASS_PROFILE"] == "0");
         Require(sparse["SHADGT_GT7_TESS_FRAGMENT"] == "1" && sparse["SHADGT_NATIVE_PREPARE"] == "0");
         Require(GT7Lows.Arguments(77, "sample", "test.csv").Contains(" --qpc_time "));
+        // DIAG-GT7-934: old four-list saturation and partial query reads are not complete.
+        Require(GT7Lows.CompleteCoverage("DIAG-GT7-934-COVER seen=73 captured=73 valid=73"));
+        Require(!GT7Lows.CompleteCoverage("DIAG-GT7-934-COVER seen=73 captured=4 valid=4"));
+        Require(!GT7Lows.CompleteCoverage("DIAG-GT7-934-COVER seen=73 captured=73 valid=71"));
+        Require(!GT7Lows.CompleteCoverage("DIAG-GT7-934-COVER seen=0 captured=0 valid=0"));
+        Require(!GT7Lows.CompleteCoverage("DIAG-GT7-934-COVER seen=73 captured=73"));
         Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_DIAG_GT7_PASS_PROFILE=0"}, sparse));
 #endif
         var split = GT7Lows.TessProfile(true);

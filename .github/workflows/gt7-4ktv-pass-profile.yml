@@ -1,5 +1,5 @@
-# DIAG-GT7-933: isolated optimized NVIDIA GPU pass sampling.
-name: GT7 Pro 4K TV sparse GPU pass profile
+# DIAG-GT7-934: isolated optimized NVIDIA GPU pass sampling.
+name: GT7 Pro 4K TV full-frame GPU pass profile
 on:
   push:
     branches: [perf/gt7-4ktv-pass-profile]
@@ -83,7 +83,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check F/G profiles and synthetic 90-second GPU and display records
+      - name: Check F/G2 profiles and synthetic 90-second GPU and display records
         shell: pwsh
         working-directory: tools/gt7-lows
         run: |
@@ -146,13 +146,13 @@ jobs:
               flavor = 'GpuProfile'
               sha256 = $hash
           } | ConvertTo-Json | Set-Content artifacts/ps4pro/BUILD-INFO.json
-      - name: Pin and check the 90-second F/G tool with this exact PRX
+      - name: Pin and check the 90-second F/G2 tool with this exact PRX
         working-directory: source/tools/gt7-lows
         shell: pwsh
-        run: ./build-90.ps1 -Variant G
+        run: ./build-90.ps1 -Variant G2
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: GT7-4KTV-GPU-Profile-G-${{ github.sha }}
+          name: GT7-4KTV-GPU-Profile-G2-${{ github.sha }}
           path: source/artifacts/ps4pro/
           if-no-files-found: error
           retention-days: 30

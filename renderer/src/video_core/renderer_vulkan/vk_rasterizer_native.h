@@ -336,10 +336,24 @@ private:
         u64 uploads_at = 0, upload_bytes_at = 0; ///< registry counters at the segment's start
 #ifdef SHADGT_GT7_GPU_PROFILE // DIAG-GT7-933
         u64 qpc = 0, qpc_frequency = 0, end_frame = 0, timestamp_mask = 0;
-        u32 list_index = 0;
+        u32 list_index = 0, query_base = 0, query_capacity = 0; // DIAG-GT7-934
         bool merged_tail = false;
 #endif
     };
+#ifdef SHADGT_GT7_GPU_PROFILE
+    // DIAG-GT7-934: one pool owns all contiguous timestamp ranges of a sampled frame.
+    // It is sealed only after the last list ends and recycled only after its last tick.
+    struct GpuProfileFrame {
+        vk::QueryPool pool{};
+        u64 frame = 0, tick = 0, qpc = 0, qpf = 0;
+        u32 seen = 0, used = 0, logged = 0;
+        std::array<double, 6> bins{};
+        double queue_span_ms = -1.0;
+        u64 draws = 0, depth = 0, tess = 0, dispatches = 0;
+        bool detailed = false, started_open = false;
+        std::vector<std::unique_ptr<GpuTiming>> lists;
+    };
+#endif
 #endif
     /// OPT-014: what a list bound in one set of its last graphics pipeline layout.
     struct SetMemo {
@@ -1339,9 +1353,14 @@ private:
         return t && !t->segments.empty() ? &t->segments.back() : nullptr;
     }
 #ifdef SHADGT_GT7_GPU_PROFILE // DIAG-GT7-933
-    static constexpr u32 GpuTimeQueries = 128;
-    u64 gpu_profile_collect_frame = ~0ull, gpu_profile_sample_frame = ~0ull;
-    u32 gpu_profile_frame_lists = 0;
+    // DIAG-GT7-934: the pool belongs to the active/retired frame, never to a list.
+    void GpuProfileSeal();
+    bool GpuProfileReport(GpuProfileFrame& batch, const GpuTiming& t, std::span<const u64> stamps, double period_ms);
+    void GpuProfileCoverage(const GpuProfileFrame& batch, u32 valid);
+    u64 gpu_profile_collect_frame = ~0ull;
+    bool gpu_profile_started_open = false;
+    std::unique_ptr<GpuProfileFrame> gpu_profile_active;
+    std::deque<std::unique_ptr<GpuProfileFrame>> gpu_profile_pending;
 #else
     static constexpr u32 GpuTimeQueries = 1024;
 #endif

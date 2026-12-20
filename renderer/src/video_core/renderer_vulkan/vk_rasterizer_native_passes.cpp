@@ -389,75 +389,113 @@ bool NativeRenderer::GpuTimeOn() {
 }
 
 void NativeRenderer::GpuTimeBegin(Stream& s) {
-    if (!GpuTimeOn() || s.wrapped_list) {
-        return;
-    }
-#ifdef SHADGT_GT7_GPU_PROFILE // DIAG-GT7-933: only sampled serial GT7 lists, never wait or expand indefinitely.
+    if (!GpuTimeOn() || s.wrapped_list) return;
+#ifdef SHADGT_GT7_GPU_PROFILE
+    // DIAG-GT7-934: retire the previous sampled frame even if this frame is not sampled.
+    // Begin is called only after the previous main list was spliced.
+    if (gpu_profile_active && gpu_profile_active->frame != frame) GpuProfileSeal();
     if (frame % Gt7PassProfile::Interval != 0) return;
-    if (gpu_profile_sample_frame != frame) {
-        gpu_profile_sample_frame = frame;
-        gpu_profile_frame_lists = 0;
-    }
-    if (!Gt7PassProfile::Sample(frame, true, RytyGtsInRace(),
-                               !ParallelRecordingRequested(), !r.instance.IsIntel(),
-                               gpu_timing_pending.size(), gpu_profile_frame_lists)) return;
-    static_assert(GpuTimeQueries == Gt7PassProfile::Queries);
-    // Validate the queue's timestamp width once, not in any draw/dispatch.
+    // Timestamp width is invariant on this graphics queue. Check once, not per list.
     static const u64 timestamp_mask = [this] {
         const auto families = r.instance.GetPhysicalDevice().getQueueFamilyProperties();
         const u32 family = r.instance.GetGraphicsQueueFamilyIndex();
         const u32 bits = family < families.size() ? families[family].timestampValidBits : 0;
         const u64 mask = r.instance.GetDriverID() == vk::DriverId::eNvidiaProprietary && bits >= 36 ?
                          Gt7PassProfile::TimestampMask(bits) : 0;
-        LOG_WARNING(Render_Vulkan, "DIAG-GT7-933-status available={} timestamp_bits={}", mask != 0, bits);
+        LOG_WARNING(Render_Vulkan, "DIAG-GT7-934-status available={} timestamp_bits={} query_budget={} list_budget={}",
+                    mask != 0, bits, Gt7PassProfile::Queries, Gt7PassProfile::ListsPerFrame);
         return mask;
     }();
-    if (!timestamp_mask) return;
+    if (!gpu_profile_active) {
+        if (!Gt7PassProfile::Sample(frame, true, RytyGtsInRace(),
+                                   !ParallelRecordingRequested(), !r.instance.IsIntel())) return;
+        if (!timestamp_mask) return;
+        auto batch = std::make_unique<GpuProfileFrame>();
+        batch->frame = frame;
+        batch->detailed = Gt7PassProfile::Detailed(frame);
+        batch->started_open = gpu_profile_started_open;
+#ifdef _WIN32
+        LARGE_INTEGER qpc{}, frequency{};
+        if (QueryPerformanceCounter(&qpc) && QueryPerformanceFrequency(&frequency)) {
+            batch->qpc = static_cast<u64>(qpc.QuadPart);
+            batch->qpf = static_cast<u64>(frequency.QuadPart);
+        }
 #endif
+        // At most Pools live query pools including all retired frames. No GPU wait.
+        if (!gpu_timing_pools.empty()) {
+            batch->pool = gpu_timing_pools.back();
+            gpu_timing_pools.pop_back();
+        } else if (gpu_profile_pending.size() < Gt7PassProfile::Pools) {
+            const auto [result, made] = r.instance.GetDevice().createQueryPool(vk::QueryPoolCreateInfo{
+                .queryType = vk::QueryType::eTimestamp, .queryCount = Gt7PassProfile::Queries,
+            });
+            if (result == vk::Result::eSuccess) batch->pool = made;
+        }
+        gpu_profile_active = std::move(batch);
+    }
+    auto& batch = *gpu_profile_active;
+    ++batch.seen;
+    const u32 capacity = Gt7PassProfile::Capacity(batch.used, u32(batch.lists.size()), batch.detailed);
+    if (!batch.pool || !capacity) return;
+    auto timing = std::make_unique<GpuTiming>();
+    timing->pool = batch.pool;
+    timing->frame = frame;
+    timing->list_index = batch.seen;
+    timing->query_base = batch.used;
+    timing->query_capacity = capacity;
+    timing->timestamp_mask = timestamp_mask;
+#ifdef _WIN32
+    LARGE_INTEGER qpc{};
+    if (QueryPerformanceCounter(&qpc)) {
+        timing->qpc = static_cast<u64>(qpc.QuadPart);
+        timing->qpc_frequency = batch.qpf;
+    }
+#endif
+    timing->segments.reserve(capacity - 1);
+    // Reset only this list's reserved range; the next list reuses any *unwritten* suffix.
+    // Earlier written timestamps remain intact until the entire frame is collected.
+    s.cmd.resetQueryPool(timing->pool, timing->query_base, capacity);
+    s.cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, timing->pool, timing->query_base);
+    timing->used = 1;
+#else
     vk::QueryPool pool{};
     if (!gpu_timing_pools.empty()) {
         pool = gpu_timing_pools.back();
         gpu_timing_pools.pop_back();
     } else {
         const auto [result, made] = r.instance.GetDevice().createQueryPool(vk::QueryPoolCreateInfo{
-            .queryType = vk::QueryType::eTimestamp,
-            .queryCount = GpuTimeQueries,
+            .queryType = vk::QueryType::eTimestamp, .queryCount = GpuTimeQueries,
         });
-        if (result != vk::Result::eSuccess) {
-            return;
-        }
+        if (result != vk::Result::eSuccess) return;
         pool = made;
     }
     auto timing = std::make_unique<GpuTiming>();
     timing->pool = pool;
     timing->frame = frame;
-#ifdef SHADGT_GT7_GPU_PROFILE
-#ifdef _WIN32
-    LARGE_INTEGER qpc{}, frequency{};
-    if (QueryPerformanceCounter(&qpc) && QueryPerformanceFrequency(&frequency)) {
-        timing->qpc = static_cast<u64>(qpc.QuadPart);
-        timing->qpc_frequency = static_cast<u64>(frequency.QuadPart);
-    }
+    s.cmd.resetQueryPool(pool, 0, GpuTimeQueries);
+    s.cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, timing->used++);
 #endif
-    timing->timestamp_mask = timestamp_mask;
-    timing->list_index = ++gpu_profile_frame_lists;
-    timing->segments.reserve(GpuTimeQueries - 1);
-#endif
-    timing->cpu_s =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - gpu_timing_start).count();
+    timing->cpu_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - gpu_timing_start).count();
     timing->segments.emplace_back();
     const auto& registry_stats = registry->GetStats();
     timing->uploads_at = registry_stats.uploads.load(std::memory_order_relaxed);
     timing->upload_bytes_at = registry_stats.upload_bytes.load(std::memory_order_relaxed);
-    s.cmd.resetQueryPool(pool, 0, GpuTimeQueries);
-    s.cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, timing->used++);
     s.gpu_timing = std::move(timing);
 }
 
 void NativeRenderer::GpuTimeMark(Stream& s, bool last) {
     GpuTiming* t = s.gpu_timing.get();
     if (!t) return;
-    if (!last && !Gt7PassProfile::Mark(t->used, GpuTimeQueries)) {
+#ifdef SHADGT_GT7_GPU_PROFILE
+    if (!last && t->query_capacity == 2) {
+        t->merged_tail = gpu_profile_active->detailed; // coarse is intentional, detail may be truncated
+        return;
+    }
+    const u32 capacity = t->query_capacity, base = t->query_base;
+#else
+    const u32 capacity = GpuTimeQueries, base = 0;
+#endif
+    if (!last && !Gt7PassProfile::Mark(t->used, capacity)) {
 #ifdef SHADGT_GT7_GPU_PROFILE
         t->merged_tail = true;
 #endif
@@ -473,7 +511,7 @@ void NativeRenderer::GpuTimeMark(Stream& s, bool last) {
     seg.upload_bytes += upload_bytes - t->upload_bytes_at;
     t->uploads_at = uploads;
     t->upload_bytes_at = upload_bytes;
-    s.cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, t->pool, t->used++);
+    s.cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, t->pool, base + t->used++);
     if (!last) t->segments.emplace_back();
 }
 
@@ -489,18 +527,148 @@ void NativeRenderer::GpuTimeEnd(Stream& s, u64 tick) {
     t->tick = tick;
     t->cpu_end_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - gpu_timing_start).count();
+#ifdef SHADGT_GT7_GPU_PROFILE
+    auto& batch = *gpu_profile_active;
+    batch.used += t->used;
+    batch.tick = std::max(batch.tick, tick);
+    batch.lists.push_back(std::move(s.gpu_timing));
+#else
     gpu_timing_pending.push_back(std::move(s.gpu_timing));
+#endif
 }
 
+#ifdef SHADGT_GT7_GPU_PROFILE
+// DIAG-GT7-934: list times and metadata are emitted from one nonblocking query read per frame.
+bool NativeRenderer::GpuProfileReport(GpuProfileFrame& batch, const GpuTiming& t, std::span<const u64> stamps, double period_ms) {
+    if (t.used < 2 || stamps.size() != t.used || t.segments.size() != t.used - 1) return false;
+    // These are intervals on the graphics queue, including waits at existing barriers.
+    // Not exclusive shader execution times. Report all intervals >= 0.2 ms, even in a
+    // fast scene. Keep each sampled list identifiable by its CPU QPC timestamp.
+    // Classify by the work recorded in a bounded interval, not by GPU hardware-stage
+    // utilization. Mixed and unclassified spans are explicitly retained.
+    std::array<double, 6> bins{}; // depth, tess colour, other colour, compute, mixed, no draw/dispatch
+    std::vector<std::pair<double, u32>> segs;
+    u64 draws = 0, depth = 0, tess = 0, dispatches = 0;
+    const auto elapsed = [&](u32 i, u32 j) {
+        return double(Gt7PassProfile::Elapsed(stamps[i], stamps[j], t.timestamp_mask)) * period_ms;
+    };
+    const double span = elapsed(0, t.used - 1);
+    for (u32 i = 0; i + 1 < t.used && i < t.segments.size(); ++i) {
+        const double ms = elapsed(i, i + 1);
+        const auto& g = t.segments[i];
+        draws += g.draws; depth += g.depth_draws; tess += g.tess_draws; dispatches += g.dispatches;
+        const u32 kind = g.draws ?
+            (g.dispatches || g.mixed_target ? 4 :
+             g.depth_draws == g.draws ? 0 :
+             g.depth_draws ? 4 :
+             g.tess_draws == g.draws ? 1 :
+             g.tess_draws ? 4 : 2) : g.dispatches ? 3 : 5;
+        bins[kind] += ms;
+        if (ms >= 0.2) segs.emplace_back(ms, i);
+    }
+    std::ranges::sort(segs, std::greater{});
+    double total = 0.0;
+    for (double ms : bins) total += ms;
+    // Reject a corrupted or multiply-wrapped sequence. Measure and report only a
+    // self-consistent span. The 10 s ceiling keeps a bad timestamp from becoming a false hit.
+    if (span <= 10000.0 && std::abs(total - span) <= 0.01) {
+        // Preserve the full sum even if tiny lists are omitted from the log. This
+        // bounds warning traffic on frames with many tiny compute/copy lists.
+        for (u32 i = 0; i < bins.size(); ++i) batch.bins[i] += bins[i];
+        batch.draws += draws; batch.depth += depth; batch.tess += tess; batch.dispatches += dispatches;
+        if (span < 0.1 && !draws) return true;
+        ++batch.logged;
+        LOG_WARNING(Render_Vulkan,
+            "DIAG-GT7-934 frame={} end_frame={} list={} qpc={} qpf={} tick={} span_ms={:.3f} "
+            "queries={} merged_tail={} draws={} depth={} tess={} dispatch={} depth_ms={:.3f} tess_colour_ms={:.3f} colour_ms={:.3f} "
+            "compute_ms={:.3f} mixed_ms={:.3f} other_ms={:.3f}",
+            t.frame, t.end_frame, t.list_index, t.qpc, t.qpc_frequency, t.tick,
+            span, t.used, t.merged_tail, draws, depth, tess, dispatches,
+            bins[0], bins[1], bins[2], bins[3], bins[4], bins[5]);
+        // A bounded number of separate lines, below the logger's line size limit.
+        for (size_t k = 0; k < std::min<size_t>(8, segs.size()); ++k) {
+            const auto [ms, i] = segs[k];
+            const GpuSegment& g = t.segments[i];
+            LOG_WARNING(Render_Vulkan,
+                "DIAG-GT7-934-SEG frame={} list={} seg={} ms={:.3f} draws={} depth={} tess={} inst={} indirect={} "
+                "target={}x{}x{} mixed={} max_idx_inst={} max_vs={:#x} max_ps={:#x} "
+                "first_ps={:#x} last_ps={:#x} dispatch={} groups={} max_cs={:#x} last_cs={:#x} upload_bytes={}",
+                t.frame, t.list_index, i, ms, g.draws, g.depth_draws, g.tess_draws, g.multi_instance, g.indirect_draws,
+                g.width, g.height, g.layers, g.mixed_target, g.max_prims, g.max_prims_vs,
+                g.max_prims_ps, g.first_ps, g.last_ps, g.dispatches, g.max_groups,
+                g.max_groups_cs, g.last_cs, g.upload_bytes);
+        }
+        return true;
+    } else {
+        LOG_WARNING(Render_Vulkan, "DIAG-GT7-934-invalid frame={} list={} timestamp span inconsistent", t.frame, t.list_index);
+        return false;
+    }
+}
+
+void NativeRenderer::GpuProfileCoverage(const GpuProfileFrame& batch, u32 valid) {
+    u32 crossed = 0, merged = 0;
+    for (const auto& t : batch.lists) {
+        crossed += t->end_frame != batch.frame;
+        merged += t->merged_tail;
+    }
+    LOG_WARNING(Render_Vulkan,
+        "DIAG-GT7-934-COVER frame={} qpc={} qpf={} detailed={} started_open={} seen={} captured={} "
+        "valid={} logged={} queries={} pool={} crossed={} merged={} draws={} depth={} tess={} dispatch={} "
+        "queue_span_ms={:.3f} depth_ms={:.3f} tess_colour_ms={:.3f} colour_ms={:.3f} compute_ms={:.3f} mixed_ms={:.3f} other_ms={:.3f}",
+        batch.frame, batch.qpc, batch.qpf, batch.detailed, batch.started_open, batch.seen,
+        batch.lists.size(), valid, batch.logged, batch.used, bool(batch.pool), crossed, merged,
+        batch.draws, batch.depth, batch.tess, batch.dispatches, batch.queue_span_ms,
+        batch.bins[0], batch.bins[1], batch.bins[2], batch.bins[3], batch.bins[4], batch.bins[5]);
+}
+
+void NativeRenderer::GpuProfileSeal() {
+    auto batch = std::move(gpu_profile_active);
+    if (!batch->pool || batch->lists.empty()) {
+        GpuProfileCoverage(*batch, 0);
+        if (batch->pool) gpu_timing_pools.push_back(batch->pool);
+        return;
+    }
+    gpu_profile_pending.push_back(std::move(batch));
+}
+
+void NativeRenderer::GpuTimeCollect() {
+    if (gpu_profile_pending.empty() || gpu_profile_collect_frame == frame) return;
+    gpu_profile_collect_frame = frame;
+    const vk::Device vk_device = r.instance.GetDevice();
+    const double period_ms = double(r.instance.GetImageLimits().timestampPeriod) / 1e6;
+    static thread_local std::vector<u64> stamps;
+    while (!gpu_profile_pending.empty()) {
+        auto& batch = *gpu_profile_pending.front();
+        // The entire frame is sealed and all its lists have finished, including the last tick.
+        if (!r.scheduler.IsFree(batch.tick)) break;
+        stamps.resize(batch.used);
+        const auto result = vk_device.getQueryPoolResults(
+            batch.pool, 0, batch.used, stamps.size() * sizeof(u64), stamps.data(), sizeof(u64),
+            vk::QueryResultFlagBits::e64);
+        if (result == vk::Result::eNotReady) break;
+        u32 valid = 0;
+        if (result == vk::Result::eSuccess) {
+            const std::span<const u64> all{stamps};
+            for (const auto& t : batch.lists) {
+                if (t->query_base <= all.size() && t->used <= all.size() - t->query_base)
+                    valid += GpuProfileReport(batch, *t, all.subspan(t->query_base, t->used), period_ms);
+            }
+            if (valid == batch.lists.size() && !all.empty()) {
+                const double span = double(Gt7PassProfile::Elapsed(all.front(), all.back(),
+                                            batch.lists.front()->timestamp_mask)) * period_ms;
+                if (span <= 10000.0) batch.queue_span_ms = span;
+            }
+        }
+        GpuProfileCoverage(batch, valid);
+        gpu_timing_pools.push_back(batch.pool);
+        gpu_profile_pending.pop_front();
+    }
+}
+#else
 void NativeRenderer::GpuTimeCollect() {
     if (gpu_timing_pending.empty()) {
         return;
     }
-#ifdef SHADGT_GT7_GPU_PROFILE
-    // No per-list polling of a fence in the profiling build.
-    if (gpu_profile_collect_frame == frame) return;
-    gpu_profile_collect_frame = frame;
-#endif
     const double period_ms = double(r.instance.GetImageLimits().timestampPeriod) / 1e6;
     const vk::Device vk_device = r.instance.GetDevice();
     static thread_local std::vector<u64> stamps;
@@ -509,14 +677,9 @@ void NativeRenderer::GpuTimeCollect() {
         // FIX-GT7-014: only once the list's submission is done. A pool used before can still
         // report that use's results until the GPU runs this list's reset: eSuccess alone took
         // them for this list's, and the pool went back to the free ones while the GPU had it.
-#ifdef SHADGT_GT7_GPU_PROFILE
-        // One frame-gated, nonblocking timeline-counter refresh if the cache is stale.
-        if (!r.scheduler.IsFree(t.tick)) break;
-#else
         if (!r.scheduler.IsFree(t.tick)) {
             break; // later lists come after it
         }
-#endif
         stamps.assign(t.used, 0);
         const vk::Result result = vk_device.getQueryPoolResults(
             t.pool, 0, t.used, stamps.size() * sizeof(u64), stamps.data(), sizeof(u64),
@@ -524,65 +687,7 @@ void NativeRenderer::GpuTimeCollect() {
         if (result == vk::Result::eNotReady) {
             break; // the GPU has not run it yet (later lists come after it)
         }
-        if (result == vk::Result::eSuccess && t.used >= 2
-#ifndef SHADGT_GT7_GPU_PROFILE
-            && std::ranges::is_sorted(stamps)
-#endif
-            ) {
-#ifdef SHADGT_GT7_GPU_PROFILE
-            // These are intervals on the graphics queue, including waits at existing barriers.
-            // Not exclusive shader execution times. Report all intervals >= 0.2 ms, even in a
-            // fast scene. Keep each sampled list identifiable by its CPU QPC timestamp.
-            // Classify by the work recorded in a bounded interval, not by GPU hardware-stage
-            // utilization. Mixed and unclassified spans are explicitly retained.
-            std::array<double, 6> bins{}; // depth, tess colour, other colour, compute, mixed, no draw/dispatch
-            std::vector<std::pair<double, u32>> segs;
-            const auto elapsed = [&](u32 i, u32 j) {
-                return double(Gt7PassProfile::Elapsed(stamps[i], stamps[j], t.timestamp_mask)) * period_ms;
-            };
-            const double span = elapsed(0, t.used - 1);
-            for (u32 i = 0; i + 1 < t.used && i < t.segments.size(); ++i) {
-                const double ms = elapsed(i, i + 1);
-                const auto& g = t.segments[i];
-                const u32 kind = g.draws ?
-                    (g.dispatches || g.mixed_target ? 4 :
-                     g.depth_draws == g.draws ? 0 :
-                     g.depth_draws ? 4 :
-                     g.tess_draws == g.draws ? 1 :
-                     g.tess_draws ? 4 : 2) : g.dispatches ? 3 : 5;
-                bins[kind] += ms;
-                if (ms >= 0.2) segs.emplace_back(ms, i);
-            }
-            std::ranges::sort(segs, std::greater{});
-            double total = 0.0;
-            for (double ms : bins) total += ms;
-            // Reject a corrupted or multiply-wrapped sequence. Measure and report only a
-            // self-consistent span. The 10 s ceiling keeps a bad timestamp from becoming a false hit.
-            if (span <= 10000.0 && std::abs(total - span) <= 0.01) {
-                LOG_WARNING(Render_Vulkan,
-                    "DIAG-GT7-933 frame={} end_frame={} list={} qpc={} qpf={} tick={} span_ms={:.3f} "
-                    "queries={} merged_tail={} depth_ms={:.3f} tess_colour_ms={:.3f} colour_ms={:.3f} "
-                    "compute_ms={:.3f} mixed_ms={:.3f} other_ms={:.3f}",
-                    t.frame, t.end_frame, t.list_index, t.qpc, t.qpc_frequency, t.tick,
-                    span, t.used, t.merged_tail,
-                    bins[0], bins[1], bins[2], bins[3], bins[4], bins[5]);
-                // A bounded number of separate lines, below the logger's line size limit.
-                for (size_t k = 0; k < std::min<size_t>(8, segs.size()); ++k) {
-                    const auto [ms, i] = segs[k];
-                    const GpuSegment& g = t.segments[i];
-                    LOG_WARNING(Render_Vulkan,
-                        "DIAG-GT7-933-SEG frame={} list={} seg={} ms={:.3f} draws={} depth={} tess={} inst={} indirect={} "
-                        "target={}x{}x{} mixed={} max_idx_inst={} max_vs={:#x} max_ps={:#x} "
-                        "first_ps={:#x} last_ps={:#x} dispatch={} groups={} max_cs={:#x} last_cs={:#x} upload_bytes={}",
-                        t.frame, t.list_index, i, ms, g.draws, g.depth_draws, g.tess_draws, g.multi_instance, g.indirect_draws,
-                        g.width, g.height, g.layers, g.mixed_target, g.max_prims, g.max_prims_vs,
-                        g.max_prims_ps, g.first_ps, g.last_ps, g.dispatches, g.max_groups,
-                        g.max_groups_cs, g.last_cs, g.upload_bytes);
-                }
-            } else {
-                LOG_WARNING(Render_Vulkan, "DIAG-GT7-933-invalid frame={} list={} timestamp span inconsistent", t.frame, t.list_index);
-            }
-#else
+        if (result == vk::Result::eSuccess && t.used >= 2 && std::ranges::is_sorted(stamps)) {
             const double list_ms = double(stamps[t.used - 1] - stamps[0]) * period_ms;
             const double gap_ms = gpu_timing_prev_end != 0 && stamps[0] > gpu_timing_prev_end
                                       ? double(stamps[0] - gpu_timing_prev_end) * period_ms
@@ -632,12 +737,10 @@ void NativeRenderer::GpuTimeCollect() {
                             t.frame, t.cpu_s, list_ms, draws, dispatches, t.segments.size(),
                             (t.cpu_end_s - t.cpu_s) * 1000.0, gap_ms, cpu_gap_ms, text);
             }
-#endif
         }
         gpu_timing_pools.push_back(t.pool);
         gpu_timing_pending.pop_front();
     }
-#ifndef SHADGT_GT7_GPU_PROFILE
     const auto now = std::chrono::steady_clock::now();
     if (now - gpu_timing_report >= std::chrono::seconds{10}) {
         auto& st = gpu_time_stats;
@@ -648,8 +751,8 @@ void NativeRenderer::GpuTimeCollect() {
         st = {};
         gpu_timing_report = now;
     }
-#endif
 }
+#endif
 #endif // diagnostic-only GPU timing
 
 bool NativeRenderer::LdsBatchOn() {

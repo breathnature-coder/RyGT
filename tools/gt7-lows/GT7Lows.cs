@@ -60,7 +60,7 @@ internal static class GT7Lows
         return options;
     }
 #if GT7_PASS_PROFILE
-    // DIAG-GT7-933: both arms keep the F rendering path and cache. Only sparse sampling differs.
+    // DIAG-GT7-934: both arms keep the F rendering path and cache. Only sparse sampling differs.
     internal static Dictionary<string,string> PassProfile(bool enable)
     {
         var options = TessProfile(true);
@@ -136,7 +136,7 @@ internal static class GT7Lows
             if (options.TryGetValue("SHADGT_DIAG_GT7_PASS_PROFILE", out probe) && probe == "1" &&
                 (s.Trim().Equals("stdout_level=Error", StringComparison.OrdinalIgnoreCase) ||
                  s.Trim().Equals("stdout_level=Critical", StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidOperationException("G 版保留 Warning 日志级别，否则阶段样本无法写出。");
+                throw new InvalidOperationException("G2 版保留 Warning 日志级别，否则阶段样本无法写出。");
 #endif
             string[] row = s.Split(new char[] {'='}, 3);
             if (row.Length != 3 || row[0].Trim() != "env" || !row[1].StartsWith("1|")) continue;
@@ -310,7 +310,7 @@ internal static class GT7Lows
         Save(file, stamp, arm, label, frames);
         Console.WriteLine("已写入 " + file);
 #if GT7_PASS_PROFILE
-        if (arm == "G" || arm == "R") {
+        if (arm == "G2" || arm == "R") {
             // Renderer uses the normal asynchronous warning sink. Extract only our records;
             // never package the entire user log or interrupt gameplay to read it.
             Thread.Sleep(1500);
@@ -318,25 +318,49 @@ internal static class GT7Lows
             try {
                 if (!File.Exists(log)) throw new FileNotFoundException("未找到本次游戏 stdout.log。", log);
                 var path = Path.Combine(folder, "gpu-pass.log");
-                int n = 0;
+                int n = 0, cover = 0, full = 0;
                 using (var reader = new StreamReader(new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)))
                 using (var writer = new StreamWriter(path, false, new UTF8Encoding(false))) {
                     string line;
                     while ((line = reader.ReadLine()) != null) {
-                        int start = line.IndexOf("DIAG-GT7-933", StringComparison.Ordinal);
+                        int start = line.IndexOf("DIAG-GT7-934", StringComparison.Ordinal);
                         if (start < 0) continue;
-                        if (line.IndexOf("DIAG-GT7-933 frame=", StringComparison.Ordinal) >= 0) ++n;
-                        writer.WriteLine(line.Substring(start));
+                        if (line.IndexOf("DIAG-GT7-934 frame=", StringComparison.Ordinal) >= 0) ++n;
+                        string record = line.Substring(start);
+                        if (record.StartsWith("DIAG-GT7-934-COVER ", StringComparison.Ordinal)) {
+                            ++cover;
+                            if (CompleteCoverage(record)) ++full;
+                        }
+                        writer.WriteLine(record);
                     }
                 }
-                Console.WriteLine("已提取 {0} 条 GPU 列表样本。请发送本次 results 子目录（raw.csv 和 gpu-pass.log）及汇总。", n);
-                if (n == 0) Console.WriteLine("未取得 GPU 样本，请保留完整 stdout.log，文件为 " + log);
+                Console.WriteLine("已提取 {0} 条 GPU 列表样本，{1} 个帧覆盖记录，其中 {2} 个列表完整（含预热）。", n, cover, full);
+                Console.WriteLine("请发送本次 results 子目录（raw-1.csv 和 gpu-pass.log）及汇总。");
+                if (n == 0 || full == 0) Console.WriteLine("未取得完整覆盖，请保留完整 stdout.log，文件为 " + log);
             } catch (IOException e) {
                 Console.WriteLine("原始呈现记录已保存，GPU 日志提取失败。请保留 " + log + "。" + e.Message);
             }
         }
 #endif
     }
+
+#if GT7_PASS_PROFILE
+    // DIAG-GT7-934: distinguish missing, truncated and fully read *started* lists.
+    // A list crossing a display boundary is still flagged separately in the raw record.
+    internal static bool CompleteCoverage(string line)
+    {
+        int seen = -1, captured = -1, valid = -1;
+        foreach (string token in line.Split(' ')) {
+            string[] kv = token.Split('=');
+            int value;
+            if (kv.Length != 2 || !Int32.TryParse(kv[1], out value)) continue;
+            if (kv[0] == "seen") seen = value;
+            else if (kv[0] == "captured") captured = value;
+            else if (kv[0] == "valid") valid = value;
+        }
+        return seen > 0 && seen == captured && captured == valid;
+    }
+#endif
 
     internal static void Save(string file, string stamp, string arm, string label, List<Sample> frames)
     {
@@ -390,8 +414,8 @@ internal static class GT7Lows
         if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("请以普通用户启动，避免游戏继承管理员权限。");
 #if GT7_PASS_PROFILE
-        Console.WriteLine("GT7  |  GPU 阶段采样 G  |  蓝月湾 90 秒  |  933");
-        Console.WriteLine("G  稀疏 GPU 阶段采样 + PresentMon    F  同构建，关闭阶段采样");
+        Console.WriteLine("GT7  |  GPU 全帧采样 G2  |  蓝月湾 90 秒  |  934");
+        Console.WriteLine("G  全帧 GPU 采样（G2）+ PresentMon    F  同构建，关闭阶段采样");
         Console.WriteLine("P  仅试跑 F              R  补采运行中的游戏");
         Console.WriteLine("保持 4K TV、1.3 倍细节距离、比赛动态模糊、60 帧，关闭所有插帧。");
         Console.WriteLine("采样后自动提取阶段记录，请发送本次 results 子目录及汇总。");
@@ -435,8 +459,8 @@ internal static class GT7Lows
         }
 #if GT7_PASS_PROFILE
         if (key != ConsoleKey.G && key != ConsoleKey.F && key != ConsoleKey.P) return;
-        string arm = key == ConsoleKey.G ? "G" : "F";
-        var options = PassProfile(arm == "G");
+        string arm = key == ConsoleKey.G ? "G2" : "F";
+        var options = PassProfile(arm == "G2");
 #elif GT7_TESS_FRAGMENT
         if (key != ConsoleKey.D && key != ConsoleKey.F && key != ConsoleKey.P) return;
         string arm = key == ConsoleKey.D ? "D" : "F";
