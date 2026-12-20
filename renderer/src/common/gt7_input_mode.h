@@ -28,4 +28,18 @@ inline unsigned Gt7NativeInputMode() {
 inline bool Gt7NativeInputsRequested() {
     return Gt7NativeInputMode() != 0;
 }
+
+// PERF-GT7-932: F uses the D translation and changes only pipeline construction.
+// Never allow the experiment to leak into GT Sport, standalone builds, C or E.
+inline bool Gt7TessFragmentRequested() {
+#ifdef RYTY_GPU
+    static const bool requested = [] {
+        const char* p = std::getenv("SHADGT_GT7_TESS_FRAGMENT");
+        return p && p[0] == '1' && p[1] == 0 && Gt7NativeInputMode() == 1;
+    }();
+    return requested;
+#else
+    return false;
+#endif
+}
 } // namespace Common

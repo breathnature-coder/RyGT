@@ -46,6 +46,20 @@ internal static class GT7Lows
         return options;
     }
 #endif
+#if GT7_TESS_FRAGMENT
+    // PERF-GT7-932: the only experimental variable is split fragment compilation.
+    internal static Dictionary<string,string> TessProfile(bool enable)
+    {
+        var options = InputProfile(true);
+        options["SHADGT_GT7_TESS_FRAGMENT"] = enable ? "1" : "0";
+        options["SHADGT_GPL"] = "1";
+        options["SHADGT_NO_LIBRARIES"] = "0";
+        options["SHADGT_PIPELINE_LTO"] = "0";
+        options["SHADGT_SHADER_OBJECT"] = "0";
+        options["SHADGT_TESSELLATION"] = "1";
+        return options;
+    }
+#endif
     internal static int WorstStart(List<Sample> frames)
     {
         // Whole-second start, allowing a partial final bucket at capture end.
@@ -114,6 +128,10 @@ internal static class GT7Lows
             if ((name == "SHADGT_MANUAL_INTERP" || name == "SHADGT_MANUAL_INTERP_ALL") && row[2].Length > 0)
                 throw new InvalidOperationException("请先恢复默认插值设置，停用 " + name);
 #endif
+#if GT7_TESS_FRAGMENT
+            if (name == "SHADGT_DISABLE_PERF" && row[2].Length > 0)
+                throw new InvalidOperationException("对照时请先停用 SHADGT_DISABLE_PERF。");
+#endif
             string expected;
             if ((options.TryGetValue(name, out expected) && expected != row[2]) ||
                 (name == "SHADGT_TESS_LDS_EMULATION" && row[2] != "0" && row[2] != "") ||
@@ -141,6 +159,10 @@ internal static class GT7Lows
         foreach (var k in new [] {"SHADGT_MANUAL_INTERP", "SHADGT_MANUAL_INTERP_ALL"})
             if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(k)))
                 throw new InvalidOperationException("请先移除环境中的自定义插值设置 " + k);
+#endif
+#if GT7_TESS_FRAGMENT
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SHADGT_DISABLE_PERF")))
+            throw new InvalidOperationException("对照时请先清除环境中的 SHADGT_DISABLE_PERF。");
 #endif
         var lds = Environment.GetEnvironmentVariable("SHADGT_TESS_LDS_EMULATION");
         if ((!string.IsNullOrEmpty(lds) && lds != "0") ||
@@ -280,7 +302,8 @@ internal static class GT7Lows
             if (rows.Count == 0) return;
             var s = new Stats(rows);
             lines.Add(string.Join(",", stamp, arm, label, scope, s.Values()));
-            if (scope == "s1-s30" || scope == "s31-s60" || scope == "s61-s90" ||
+            if (scope == "s15-s31" || scope == "s23-s26" || scope == "s39-s42" || scope == "s59-s72" ||
+                scope == "s1-s30" || scope == "s31-s60" || scope == "s61-s90" ||
                 scope == "total" || scope == "first10s" || scope == "s15-s20" || scope.StartsWith("worst4s-") || scope == "s27-s30")
                 Console.WriteLine("{0}  平均 {1:F2} FPS   1% Low {2:F2}   超过 20 ms 共 {3} 帧   最长连续 {4:F0} ms",
                                   scope, s.Fps, s.Low, s.Slow50, s.Longest);
@@ -296,6 +319,13 @@ internal static class GT7Lows
         add("s1-s30", Slice(frames, 1, 30));
         add("s31-s60", Slice(frames, 31, 60));
         add("s61-s90", Slice(frames, 61, 90));
+#if GT7_TESS_FRAGMENT
+        // PERF-GT7-932: keep the outlier separate from the two repeatable loads.
+        add("s15-s31", Slice(frames, 15, 31));
+        add("s23-s26", Slice(frames, 23, 26));
+        add("s39-s42", Slice(frames, 39, 42));
+        add("s59-s72", Slice(frames, 59, 72));
+#endif
 #endif
         int first = WorstStart(frames);
         if (first > 0) add("worst4s-s" + first + "-s" + (first + 3), Slice(frames, first, first + 3));
@@ -312,7 +342,13 @@ internal static class GT7Lows
     {
         if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("请以普通用户启动，避免游戏继承管理员权限。");
-#if GT7_EXTENDED_INPUTS
+#if GT7_TESS_FRAGMENT
+        Console.WriteLine("GT7  |  Release F  |  蓝月湾 90 秒  |  932");
+        Console.WriteLine("F  试验分阶段编译并采样      D  基准并采样");
+        Console.WriteLine("P  仅试跑 F，不采样         R  补采已运行的游戏，标记为 R");
+        Console.WriteLine("保持 4K TV、1.3 倍模型细节距离、比赛动态模糊、60 帧，关闭所有插帧。");
+        Console.WriteLine("F 使用独立缓存。先预热两圈，待画面稳定后，在相同路标按一次 Ctrl+F7。");
+#elif GT7_EXTENDED_INPUTS
         Console.WriteLine("GT7  |  Release E  |  蓝月湾 90 秒对照  |  931");
         Console.WriteLine("D  已实测路径并采样       E  扩展硬件插值并采样");
         Console.WriteLine("P  仅试跑 E，不采样       R  补采运行中的游戏，组别标为 R");
@@ -344,7 +380,11 @@ internal static class GT7Lows
             using (var game = Game()) Capture(game, "R");
             return;
         }
-#if GT7_EXTENDED_INPUTS
+#if GT7_TESS_FRAGMENT
+        if (key != ConsoleKey.D && key != ConsoleKey.F && key != ConsoleKey.P) return;
+        string arm = key == ConsoleKey.D ? "D" : "F";
+        var options = TessProfile(arm == "F");
+#elif GT7_EXTENDED_INPUTS
         if (key != ConsoleKey.D && key != ConsoleKey.E && key != ConsoleKey.P) return;
         string arm = key == ConsoleKey.D ? "D" : "E";
         var options = ExtendedProfile(arm == "E");

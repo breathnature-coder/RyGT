@@ -64,6 +64,24 @@ constexpr bool QueueWholeTessellation(bool tessellated, bool preloading, bool st
                                       bool libraries) {
     return tessellated && !(preloading && startup && libraries);
 }
+// PERF-GT7-932: split real GT7 colour tessellation on NVIDIA only. Keep the
+// original policy for depth-only, geometry, emulated patches and whole prewarms.
+struct Gt7TessFragment {
+    bool requested, nvidia, libraries, shared_tess, heavy_gate;
+    bool tessellated, has_eval, has_fragment, has_colour, has_geometry, emulated;
+
+    constexpr bool Split() const {
+        return requested && nvidia && libraries && shared_tess && heavy_gate &&
+               tessellated && has_eval && has_fragment && has_colour && !has_geometry && !emulated;
+    }
+    // The driver may optimize the fragment library only. Only the pre-raster
+    // library contains the costly hull/domain stages. Leave FIX-057 intact there.
+    template <class Flags>
+    static constexpr Flags LibraryFlags(Flags original, Flags disable, bool split, bool fragment) {
+        return split && fragment ? (original & ~disable) : original;
+    }
+};
+
 struct SharedPipelinePolicy {
     bool libraries;
     bool disable_optimization;

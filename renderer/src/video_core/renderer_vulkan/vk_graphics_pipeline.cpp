@@ -43,6 +43,7 @@
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/compiler_worker_budget.h"
 #include "video_core/renderer_vulkan/idle_compile_queue.h"
+#include "common/gt7_input_mode.h" // PERF-GT7-932
 #include "video_core/renderer_vulkan/shared_pipeline_policy.h"
 #include "video_core/renderer_vulkan/fragment_multisample_key.h"
 #include "video_core/renderer_vulkan/shared_creation_cache.h"
@@ -1307,13 +1308,32 @@ GraphicsPipeline::GraphicsPipeline(
     // Stored ordinary pipelines use the same shared stage libraries and fast link as draws.
     // Whole-pipeline prewarm recompiles both stages for every target/blend permutation and
     // does not populate the stage-library cache used when new runtime permutations appear.
+    // PERF-GT7-932: FIX-057 protected the entire pipeline, including a pixel
+    // shader that has no tessellation code. F splits only eligible GT7 draws.
+    const bool libraries_allowed = SharedPipelineLibrariesEnabled(
+        instance.IsGraphicsPipelineLibrarySupported(), instance.IsWholePrewarm(), preloading);
+    const bool split_fragment = tessellated &&
+        Gt7TessFragment{
+            .requested = Common::Gt7TessFragmentRequested(),
+            .nvidia = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
+            .libraries = libraries_allowed,
+            .shared_tess = Mr14SharedTessellationEnabled(LinkTimeOptimization()),
+            .heavy_gate = Common::PerfFeatureEnabled(79),
+            .tessellated = tessellated,
+            .has_eval = infos[u32(Shader::SwStage::TessellationEval)] != nullptr,
+            .has_fragment = fragment_stage != nullptr,
+            .has_colour = key.num_color_attachments != 0,
+            .has_geometry = infos[u32(Shader::SwStage::Geometry)] != nullptr,
+            .emulated = is_rect_list || is_quad_list,
+        }.Split();
     const auto compile_policy = amd_policy
         ? SharedPipelinePolicy::SelectAmd(
-              SharedPipelineLibrariesEnabled(instance.IsGraphicsPipelineLibrarySupported(), instance.IsWholePrewarm(), preloading),
+              libraries_allowed,
               tessellated && (AmdWholeTessellation() || !Mr14SharedTessellationEnabled(false)))
         : SharedPipelinePolicy::Select(
-              SharedPipelineLibrariesEnabled(instance.IsGraphicsPipelineLibrarySupported(), instance.IsWholePrewarm(), preloading),
-              (tessellated && (Common::PerfFeatureEnabled(80) || !Mr14SharedTessellationEnabled(LinkTimeOptimization()))) ||
+              libraries_allowed,
+              (tessellated && !split_fragment &&
+               (Common::PerfFeatureEnabled(80) || !Mr14SharedTessellationEnabled(LinkTimeOptimization()))) ||
                   (infos[u32(Shader::SwStage::Geometry)] && WholeGeometryPipelines(instance.GetVendorID(), instance.GetDriverVersion())),
               tessellated, LinkTimeOptimization(), is_rect_list || is_quad_list);
     // AMD-322 / SHD-001: whether libraries keep link-time data for a second, optimized link.
@@ -1328,7 +1348,7 @@ GraphicsPipeline::GraphicsPipeline(
             static std::atomic<u32> tess_library_builds{};
             const auto count = ++tess_library_builds;
             if (count <= 8 || count % 128 == 0)
-                LOG_INFO(Render_Vulkan, "PERF-GT7-040: {} uses shared tessellation libraries, optimizer disabled, startup={} ({} builds)", debug_str, preloading, count);
+                LOG_INFO(Render_Vulkan, "PERF-GT7-040: {} uses shared tessellation libraries, pre-raster optimizer disabled, startup={} ({} builds)", debug_str, preloading, count);
         }
         library_link = std::make_unique<LibraryLink>();
         boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
@@ -1383,7 +1403,11 @@ GraphicsPipeline::GraphicsPipeline(
             auto& part_info = part_infos[i];
             part_info = pipeline_info;
             part_info.pNext = &library_infos[i];
-            part_info.flags = pipeline_info.flags | vk::PipelineCreateFlagBits::eLibraryKHR;
+            // PERF-GT7-932: no LTO, no relaxed floats, no change to the link or heavy gate.
+            part_info.flags = Gt7TessFragment::LibraryFlags(
+                pipeline_info.flags | vk::PipelineCreateFlagBits::eLibraryKHR,
+                vk::PipelineCreateFlags{vk::PipelineCreateFlagBits::eDisableOptimization},
+                split_fragment, i == 2); // fragment library
             if (compile_policy.background_optimization) {
                 part_info.flags |= vk::PipelineCreateFlagBits::eRetainLinkTimeOptimizationInfoEXT;
             }
@@ -1567,10 +1591,10 @@ GraphicsPipeline::GraphicsPipeline(
         // keyed by its dynamic state list below).
         fragment_key.Add(sample_locations);
         fragment_key.Add(pipeline_rendering_ci.viewMask);
-        // FIX-GT7-030: tessellated pipelines' libraries are not optimized (FIX-057): the others must
-        // not draw with them.
+        // PERF-GT7-932: key the actual fragment flags, including FIX-GT7-030.
+        // F may share an ordinary optimized fragment if every other input matches.
         fragment_key.Add(lto_relink);
-        fragment_key.Add(static_cast<bool>(pipeline_info.flags &
+        fragment_key.Add(static_cast<bool>(part_infos[2].flags &
                                            vk::PipelineCreateFlagBits::eDisableOptimization));
         for (const auto state : dynamic_states) {
             fragment_key.Add(state);

@@ -43,6 +43,17 @@ class Checks
         Require(GT7Lows.CaptureSeconds == 90 && trial["SHADGT_NATIVE_PREPARE"] == "0");
 #endif
 #if GT7_LONG_CAPTURE
+#if GT7_TESS_FRAGMENT
+        // PERF-GT7-932: D and F keep the same picture settings and D interpolation.
+        var split = GT7Lows.TessProfile(true);
+        var original = GT7Lows.TessProfile(false);
+        Require(split.Count == original.Count && split.Keys.Where(k => split[k] != original[k]).Single() == "SHADGT_GT7_TESS_FRAGMENT");
+        Require(split["SHADGT_GT7_TESS_FRAGMENT"] == "1" && original["SHADGT_GT7_TESS_FRAGMENT"] == "0");
+        Require(split["SHADGT_GT7_NATIVE_INPUTS"] == "1" && split["SHADGT_TESSELLATION"] == "1");
+        Require(split["SHADGT_PIPELINE_LTO"] == "0" && split["SHADGT_SHADER_OBJECT"] == "0" && split["SHADGT_GPL"] == "1");
+        Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_GT7_TESS_FRAGMENT=0"}, split));
+        Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_DISABLE_PERF=79"}, split));
+#endif
         var late = new List<Sample>();
         for (int second = 0; second < 90; ++second)
         {
@@ -158,6 +169,19 @@ class Checks
                 Require(output.Count(line => line.Contains("," + interval + ",1800,")) == 2);
             Require(output.Count(line => line.Contains(",s90,")) == 2);
             Require(!output.Any(line => line.Contains(",s91,")));
+#if GT7_TESS_FRAGMENT
+            foreach (string scope in new [] {",s15-s31,1020,",",s23-s26,240,",",s39-s42,240,",",s59-s72,840,"})
+                Require(output.Count(line => line.Contains(scope)) == 2);
+            Require(double.IsNaN(s.GpuWait) && double.IsNaN(s.CpuBusy) && s.DisplayN == 0);
+            File.WriteAllLines(csv, lines.Select((line, i) => line + (i == 0 ?
+                ",MsCPUBusy,MsCPUWait,MsGPUWait,MsGPULatency,MsBetweenDisplayChange" :
+                (i == 3 ? ",NA,NA,NA,NA,25" : ",16,0.5,2,3,16.67"))));
+            var extended = new Stats(Sample.Read(csv, 77));
+            Require(extended.DisplaySlow == 1 && extended.DisplayN == expected);
+            Require(extended.GpuWait == 2 && extended.GpuLatency == 3 && extended.GpuOver == 0);
+            Require(extended.CpuBusy == 16 && extended.CpuWait == .5);
+            Require(extended.Values().EndsWith(",16,0.5,2,3,5400,1,0"));
+#endif
 #endif
             Require(output.All(line => line.Split(',').Length == output[0].Split(',').Length));
             Require(output.Count(line => line.Contains(",total,")) == 2 && output.Count(line => line.StartsWith("run,")) == 1);

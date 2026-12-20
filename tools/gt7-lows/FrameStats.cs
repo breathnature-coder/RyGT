@@ -9,6 +9,10 @@ using System.Linq;
 internal sealed class Sample
 {
     internal double End, Ms, Busy, Display, Present;
+#if GT7_TESS_FRAGMENT
+    // PERF-GT7-932: parse optional fields only after PresentMon has finished.
+    internal double CpuBusy, CpuWait, GpuWait, GpuLatency, DisplayInterval;
+#endif
     internal static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
     static double Number(string s)
@@ -29,6 +33,10 @@ internal sealed class Sample
             var cols = header.Split(',');
             Func<string, int> ix = key => Array.IndexOf(cols, key);
             int id = ix("ProcessID"), chain = ix("SwapChainAddress"), dt = ix("MsBetweenPresents");
+#if GT7_TESS_FRAGMENT
+            int cb = ix("MsCPUBusy"), cw = ix("MsCPUWait"), gw = ix("MsGPUWait");
+            int gl = ix("MsGPULatency"), di = ix("MsBetweenDisplayChange");
+#endif
             int busy = ix("MsGPUBusy"), display = ix("MsUntilDisplayed"), api = ix("MsInPresentAPI");
             if (id < 0 || chain < 0 || dt < 0)
                 throw new InvalidDataException("PresentMon 列名不符合预期，请使用随附的版本。");
@@ -48,6 +56,13 @@ internal sealed class Sample
                 var ms = Number(v[dt]);
                 if (!(ms > 0)) throw new InvalidDataException("无效帧间隔，已取消汇总。");
                 group.Add(new Sample { Ms = ms, Busy = busy < 0 ? double.NaN : Number(v[busy]),
+#if GT7_TESS_FRAGMENT
+                    CpuBusy = cb < 0 ? double.NaN : Number(v[cb]),
+                    CpuWait = cw < 0 ? double.NaN : Number(v[cw]),
+                    GpuWait = gw < 0 ? double.NaN : Number(v[gw]),
+                    GpuLatency = gl < 0 ? double.NaN : Number(v[gl]),
+                    DisplayInterval = di < 0 ? double.NaN : Number(v[di]),
+#endif
                     Display = display < 0 ? double.NaN : Number(v[display]),
                     Present = api < 0 ? double.NaN : Number(v[api]) });
             }
@@ -74,9 +89,17 @@ internal sealed class Sample
 
 internal sealed class Stats
 {
-    internal const string Columns = "frames,ms,fps,low_1pct_fps,p95_ms,p99_ms,max_ms,over_17ms,n_50_to_under55,n_below50,below50_ms,longest_below50_ms,worst_halfsec_fps,gpu_samples,gpu_busy_mean_ms,gpu_busy_slow_ms,present_mean_ms,display_time_missing";
+    internal const string Columns = "frames,ms,fps,low_1pct_fps,p95_ms,p99_ms,max_ms,over_17ms,n_50_to_under55,n_below50,below50_ms,longest_below50_ms,worst_halfsec_fps,gpu_samples,gpu_busy_mean_ms,gpu_busy_slow_ms,present_mean_ms,display_time_missing"
+#if GT7_TESS_FRAGMENT
+        + ",cpu_busy_ms,cpu_wait_ms,gpu_wait_ms,gpu_latency_ms,display_samples,display_over20,gpu_busy_over_budget"
+#endif
+        ;
     internal int N, Slow50, Slow55, Over17, GpuN, MissingDisplay;
     internal double Ms, Fps, Low, P95, P99, Worst, TotalSlow, Longest, Half, Gpu, SlowGpu, Present;
+#if GT7_TESS_FRAGMENT
+    internal double CpuBusy, CpuWait, GpuWait, GpuLatency;
+    internal int DisplayN, DisplaySlow, GpuOver;
+#endif
     static double Mean(IEnumerable<double> xs)
     {
         return xs.Where(x => !double.IsNaN(x)).DefaultIfEmpty(double.NaN).Average();
@@ -98,6 +121,15 @@ internal sealed class Stats
         SlowGpu = Mean(frames.Where(f => f.Ms > 20).Select(f => f.Busy));
         Present = Mean(frames.Select(f => f.Present));
         MissingDisplay = frames.Count(f => double.IsNaN(f.Display));
+#if GT7_TESS_FRAGMENT
+        CpuBusy = Mean(frames.Select(f => f.CpuBusy));
+        CpuWait = Mean(frames.Select(f => f.CpuWait));
+        GpuWait = Mean(frames.Select(f => f.GpuWait));
+        GpuLatency = Mean(frames.Select(f => f.GpuLatency));
+        DisplayN = frames.Count(f => f.DisplayInterval > 0);
+        DisplaySlow = frames.Count(f => f.DisplayInterval > 20);
+        GpuOver = frames.Count(f => f.Busy > 1000.0 / 60);
+#endif
         double streak = 0, span = 0;
         Half = double.PositiveInfinity;
         int left = 0;
@@ -126,7 +158,11 @@ internal sealed class Stats
     internal string Values()
     {
         return string.Join(",", new double[] { N, Ms, Fps, Low, P95, P99, Worst, Over17, Slow55,
-            Slow50, TotalSlow, Longest, Half, GpuN, Gpu, SlowGpu, Present, MissingDisplay }
+            Slow50, TotalSlow, Longest, Half, GpuN, Gpu, SlowGpu, Present, MissingDisplay
+#if GT7_TESS_FRAGMENT
+            , CpuBusy, CpuWait, GpuWait, GpuLatency, DisplayN, DisplaySlow, GpuOver
+#endif
+            }
             .Select(x => double.IsNaN(x) || double.IsInfinity(x) ? "NA" : x.ToString("0.###", Sample.Inv)));
     }
 }

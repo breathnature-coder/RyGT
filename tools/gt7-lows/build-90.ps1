@@ -1,5 +1,5 @@
 # PERF-GT7-931: one timed helper build for the previous D and the new E renderer.
-param([Parameter(Mandatory=$true)][ValidateSet('D90','E')][string]$Variant)
+param([Parameter(Mandatory=$true)][ValidateSet('D90','E','F')][string]$Variant)
 $ErrorActionPreference = 'Stop'
 if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Wrong checkout' }
 # FIX-GT7-927: freeze GitHub's verified v2.6.1 x64 asset digest.
@@ -9,6 +9,8 @@ $tool = "GT7-$Variant"
 $dir = "dist/$tool"
 $defines = 'GT7_CONSTANTS,GT7_NATIVE_INPUTS,GT7_LONG_CAPTURE'
 if ($Variant -eq 'E') { $defines += ',GT7_EXTENDED_INPUTS' }
+# PERF-GT7-932: same capture duration and pinned PresentMon as D90/E.
+if ($Variant -eq 'F') { $defines += ',GT7_TESS_FRAGMENT' }
 New-Item -ItemType Directory -Force $dir | Out-Null
 function Get-Verified([string]$url, [string]$file, [string]$expected) {
     Invoke-WebRequest -Uri $url -OutFile "$dir/$file" -MaximumRetryCount 2
@@ -51,4 +53,4 @@ Get-ChildItem "$dir/*.exe" | ForEach-Object {
     "$hash  $($_.Name)"
 } | Tee-Object -Variable hashes
 $hashes | Set-Content "$dir/SHA256SUMS.txt" -Encoding ascii
-if ($Variant -eq 'E') { Copy-Item -Recurse $dir ../../artifacts/ps4pro/GT7-E }
+if ($Variant -ne 'D90') { Copy-Item -Recurse $dir ../../artifacts/ps4pro/$tool }
