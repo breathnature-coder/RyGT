@@ -20,20 +20,21 @@ jobs:
         run: |
           if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Wrong checkout' }
           $csc="$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-          $src="tools/gt7-evidence"
+          # FIX-GT7-937: Framework csc accepts the helper source names in its working directory.
+          Push-Location tools/gt7-evidence
           $refs=@('/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll')
-          & $csc /nologo /optimize+ /platform:x64 /main:Checks /out:Checks.exe @refs "$src/Collector.cs" "$src/Checks.cs"
+          & $csc /nologo /optimize+ /platform:x64 /main:Checks /out:Checks.exe @refs Collector.cs Checks.cs
           if ($LASTEXITCODE) { throw 'Compile checks failed' }
           & ./Checks.exe
           if ($LASTEXITCODE) { throw 'Checks failed' }
           New-Item -ItemType Directory dist | Out-Null
-          & $csc /nologo /optimize+ /platform:x64 /main:Collector /out:dist/Collect-GT7-H.exe @refs "$src/Collector.cs"
+          & $csc /nologo /optimize+ /platform:x64 /main:Collector /out:Collect-GT7-H.exe @refs Collector.cs
           if ($LASTEXITCODE) { throw 'Compile collector failed' }
-          Copy-Item "$src/README.md", "$src/Collector.cs", LICENSE dist/
+          Copy-Item README.md, Collector.cs, ../../LICENSE, Collect-GT7-H.exe dist/
           $env:GITHUB_SHA | Set-Content dist/COMMIT.txt -Encoding ascii
           (Get-FileHash dist/Collect-GT7-H.exe -Algorithm SHA256).Hash.ToLowerInvariant() + '  Collect-GT7-H.exe' | Set-Content dist/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: GT7-H-shader-evidence-${{ github.sha }}
-          path: dist/
+          path: tools/gt7-evidence/dist/
           if-no-files-found: error
