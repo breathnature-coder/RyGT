@@ -1,0 +1,39 @@
+# DIAG-GT7-936: build only the read-only cache evidence tool; no renderer rebuild.
+name: GT7 H offline shader evidence
+on:
+  push:
+    branches: [perf/gt7-4ktv-shader-evidence]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  collector:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Compile and test offline reader
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Wrong checkout' }
+          $csc="$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+          $src="tools/gt7-evidence"
+          $refs=@('/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll')
+          & $csc /nologo /optimize+ /platform:x64 /main:Checks /out:Checks.exe @refs "$src/Collector.cs" "$src/Checks.cs"
+          if ($LASTEXITCODE) { throw 'Compile checks failed' }
+          & ./Checks.exe
+          if ($LASTEXITCODE) { throw 'Checks failed' }
+          New-Item -ItemType Directory dist | Out-Null
+          & $csc /nologo /optimize+ /platform:x64 /main:Collector /out:dist/Collect-GT7-H.exe @refs "$src/Collector.cs"
+          if ($LASTEXITCODE) { throw 'Compile collector failed' }
+          Copy-Item "$src/README.md", "$src/Collector.cs", LICENSE dist/
+          $env:GITHUB_SHA | Set-Content dist/COMMIT.txt -Encoding ascii
+          (Get-FileHash dist/Collect-GT7-H.exe -Algorithm SHA256).Hash.ToLowerInvariant() + '  Collect-GT7-H.exe' | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: GT7-H-shader-evidence-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
