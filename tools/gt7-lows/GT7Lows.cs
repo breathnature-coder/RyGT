@@ -59,6 +59,17 @@ internal static class GT7Lows
         options["SHADGT_TESSELLATION"] = "1";
         return options;
     }
+#if GT7_HOT_COLOUR
+    // PERF-GT7-935: both arms keep F's translation and identical serial settings.
+    internal static Dictionary<string,string> HotColourProfile(bool enable)
+    {
+        var options = TessProfile(true);
+        options["SHADGT_PARALLEL_RECORDING"] = "0";
+        options["SHADGT_PRECOMPILE_LIBRARIES_ONLY"] = "0";
+        options["SHADGT_GT7_HOT_COLOUR"] = enable ? "1" : "0";
+        return options;
+    }
+#endif
 #if GT7_PASS_PROFILE
     // DIAG-GT7-934: both arms keep the F rendering path and cache. Only sparse sampling differs.
     internal static Dictionary<string,string> PassProfile(bool enable)
@@ -413,7 +424,13 @@ internal static class GT7Lows
     {
         if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("请以普通用户启动，避免游戏继承管理员权限。");
-#if GT7_PASS_PROFILE
+#if GT7_HOT_COLOUR
+        Console.WriteLine("GT7  |  Release H  |  蓝月湾 90 秒  |  935");
+        Console.WriteLine("H  热点颜色管线整体优化并采样    F  原渲染路径并采样");
+        Console.WriteLine("P  仅试跑 H，不采样        R  补采运行中的游戏");
+        Console.WriteLine("保留 4K TV、增强细节距离、比赛动态模糊和 60 帧，关闭内外帧生成。");
+        Console.WriteLine("H 使用独立缓存。完成着色器编译并预热两圈后，按一次 Ctrl+F7。");
+#elif GT7_PASS_PROFILE
         Console.WriteLine("GT7  |  GPU 全帧采样 G2  |  蓝月湾 90 秒  |  934");
         Console.WriteLine("G  全帧 GPU 采样（G2）+ PresentMon    F  同构建，关闭阶段采样");
         Console.WriteLine("P  仅试跑 F              R  补采运行中的游戏");
@@ -457,7 +474,11 @@ internal static class GT7Lows
             using (var game = Game()) Capture(game, "R");
             return;
         }
-#if GT7_PASS_PROFILE
+#if GT7_HOT_COLOUR
+        if (key != ConsoleKey.H && key != ConsoleKey.F && key != ConsoleKey.P) return;
+        string arm = key == ConsoleKey.F ? "F" : "H";
+        var options = HotColourProfile(arm == "H");
+#elif GT7_PASS_PROFILE
         if (key != ConsoleKey.G && key != ConsoleKey.F && key != ConsoleKey.P) return;
         string arm = key == ConsoleKey.G ? "G2" : "F";
         var options = PassProfile(arm == "G2");

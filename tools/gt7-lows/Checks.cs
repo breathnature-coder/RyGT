@@ -45,6 +45,19 @@ class Checks
 #if GT7_LONG_CAPTURE
 #if GT7_TESS_FRAGMENT
         // PERF-GT7-932: D and F keep the same picture settings and D interpolation.
+#if GT7_HOT_COLOUR
+        // PERF-GT7-935: one variable separates both warmed ordinary Release arms.
+        var hot = GT7Lows.HotColourProfile(true);
+        var cold = GT7Lows.HotColourProfile(false);
+        Require(hot.Count == cold.Count &&
+                hot.Keys.Where(k => hot[k] != cold[k]).Single() == "SHADGT_GT7_HOT_COLOUR");
+        Require(hot["SHADGT_GT7_HOT_COLOUR"] == "1" && cold["SHADGT_GT7_HOT_COLOUR"] == "0");
+        Require(hot["SHADGT_GT7_TESS_FRAGMENT"] == "1" && hot["SHADGT_GT7_NATIVE_INPUTS"] == "1" &&
+                hot["SHADGT_PARALLEL_RECORDING"] == "0" && hot["SHADGT_PIPELINE_LTO"] == "0" &&
+                hot["SHADGT_PRECOMPILE_LIBRARIES_ONLY"] == "0");
+        Require(!hot.ContainsKey("SHADGT_DIAG_GT7_PASS_PROFILE"));
+        Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_GT7_HOT_COLOUR=0"}, hot));
+#endif
 #if GT7_PASS_PROFILE
         // DIAG-GT7-933: one experimental option, QPC-aligned raw capture.
         var sparse = GT7Lows.PassProfile(true);

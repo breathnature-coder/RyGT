@@ -45,6 +45,7 @@
 #include "video_core/renderer_vulkan/idle_compile_queue.h"
 #include "common/gt7_input_mode.h" // PERF-GT7-932
 #include "video_core/renderer_vulkan/shared_pipeline_policy.h"
+#include "video_core/renderer_vulkan/gt7_hot_colour_policy.h" // PERF-GT7-935
 #include "video_core/renderer_vulkan/fragment_multisample_key.h"
 #include "video_core/renderer_vulkan/shared_creation_cache.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -1338,6 +1339,47 @@ GraphicsPipeline::GraphicsPipeline(
               tessellated, LinkTimeOptimization(), is_rect_list || is_quad_list);
     // AMD-322 / SHD-001: whether libraries keep link-time data for a second, optimized link.
     const bool lto_relink = compile_policy.background_optimization;
+    // PERF-GT7-935: the G2 capture's varying cost was in ordinary colour draws (especially
+    // instanced indirect geometry). Both shader libraries are ordinarily optimized separately,
+    // but the fast link does not optimize across their interface. Try a whole pipeline using
+    // exactly the same modules, complete layout, render state and sample locations.
+    // No draw counts, shader math, resource binding, LOD or sample positions are changed.
+    const auto* vertex_stage = canonical_stages[u32(Shader::SwStage::Vertex)];
+    if (Gt7HotColourAdmission{
+            .requested = Common::Gt7HotColourRequested(),
+            .nvidia = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
+            .libraries = compile_policy.libraries,
+            .vertex = vertex_stage && vertex_stage->hw_stage == Shader::HwStage::Vertex,
+            .fragment = fragment_stage != nullptr,
+            .colour = key.num_color_attachments != 0,
+            .tessellation = tessellated || infos[u32(Shader::SwStage::TessellationEval)] != nullptr,
+            .geometry = infos[u32(Shader::SwStage::Geometry)] != nullptr,
+            .emulated = is_rect_list || is_quad_list,
+            .shader_objects = instance.IsShaderObjectEnabled(),
+            .libraries_only = g_pipeline_libraries_only,
+            .lto = LinkTimeOptimization(),
+            .auxiliary = shader_stages.size() != 2,
+            .lds = lds_emulation != 0,
+            .vs = vertex_stage ? vertex_stage->pgm_hash : 0,
+            .ps = fragment_stage ? fragment_stage->pgm_hash : 0,
+        }.Whole()) {
+        // Keep only one optional whole-driver build in flight; it may be more costly
+        // to compile than the separate libraries. The ordinary path remains the fallback.
+        static std::mutex hot_compile;
+        std::scoped_lock compile_lock{hot_compile};
+        auto [result, whole] = PipelineBinaryStore::StoresEverything(instance)
+            ? PipelineBinaryStore::CreateGraphics(instance, device, pipeline_cache, pipeline_info)
+            : device.createGraphicsPipeline(pipeline_cache, pipeline_info);
+        if (result == vk::Result::eSuccess && whole) {
+            pipeline = vk::UniquePipeline{whole, device};
+            SetObjectName(device, *pipeline, "Graphics Pipeline {} (hot colour whole)", debug_str);
+            return;
+        }
+        if (whole) device.destroyPipeline(whole);
+        LOG_WARNING(Render_Vulkan, "PERF-GT7-935: optional whole pipeline {} failed ({}), using normal libraries",
+                    debug_str, vk::to_string(result));
+    }
+
     if (compile_policy.libraries) {
         // PERF-017: a pipeline first needed during play is built from four separately compiled
         // libraries and linked without cross-stage optimization, which the driver does in a

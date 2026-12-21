@@ -42,4 +42,16 @@ inline bool Gt7TessFragmentRequested() {
     return false;
 #endif
 }
+// PERF-GT7-935: H is a strict opt-in over the unchanged F shader translation.
+inline bool Gt7HotColourRequested() {
+#ifdef RYTY_GPU
+    static const bool requested = [] {
+        const char* p = std::getenv("SHADGT_GT7_HOT_COLOUR");
+        return Gt7TessFragmentRequested() && p && p[0] == '1' && p[1] == 0;
+    }();
+    return requested;
+#else
+    return false;
+#endif
+}
 } // namespace Common
