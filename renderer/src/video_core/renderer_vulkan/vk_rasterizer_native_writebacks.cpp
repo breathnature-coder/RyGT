@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's image writebacks, upload chunks and descriptor pools, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "common/gt7_input_mode.h"
 
 namespace Vulkan {
 
@@ -1074,16 +1075,18 @@ vk::DescriptorPool NativeRenderer::TakeDescriptorPool() {
         if (reset) std::ignore = vk_device.resetDescriptorPool(ready);
         return ready;
     }
-    static constexpr std::array<vk::DescriptorPoolSize, 5> sizes{{
+    static constexpr std::array<vk::DescriptorPoolSize, 7> sizes{{
         {vk::DescriptorType::eStorageBuffer, 8192},
         {vk::DescriptorType::eStorageBufferDynamic, 8192}, // PERF-GTS-374
         {vk::DescriptorType::eSampledImage, 8192},
         {vk::DescriptorType::eStorageImage, 1024},
         {vk::DescriptorType::eSampler, 4096},
+        {vk::DescriptorType::eUniformBuffer, 1024}, // PERF-GT7-938
+        {vk::DescriptorType::eUniformBufferDynamic, 1024},
     }};
     const auto [result, pool] = vk_device.createDescriptorPool(vk::DescriptorPoolCreateInfo{
         .maxSets = 512,
-        .poolSizeCount = static_cast<u32>(sizes.size()),
+        .poolSizeCount = static_cast<u32>(Common::Gt7UniformFlatRequested() ? sizes.size() : sizes.size() - 2),
         .pPoolSizes = sizes.data(),
     });
     ASSERT_MSG(result == vk::Result::eSuccess, "NAT-100: no descriptor pool");

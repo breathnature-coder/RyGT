@@ -3,6 +3,7 @@
 
 #include "core/emulator_settings.h"
 #include "shader_recompiler/direct_learning.h"
+#include "shader_recompiler/gt7_uniform_flat.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -175,9 +176,29 @@ void Visit(Info& info, const IR::Inst& inst) {
 
 void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
     Info& info = program.info;
+    bool flat_offsets_valid = true;
     for (IR::Block* const block : program.post_order_blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             Visit(info, inst);
+            if (profile.gt7_uniform_flat && inst.GetOpcode() == IR::Opcode::ReadConst) {
+                const auto word = inst.Flags<u32>();
+                flat_offsets_valid &= word != 0 && word < info.srt_info.flattened_bufsize_dw;
+            }
+        }
+    }
+
+    // PERF-GT7-938: decide before clearing dynamic-read flags; the serialized
+    // buffer kind is the single source of truth for shader and descriptor layout.
+    if (Gt7UniformFlat::Eligible(profile.gt7_uniform_flat,
+            info.hw_stage == HwStage::Vertex && info.sw_stage == SwStage::Vertex,
+            info.hw_stage == HwStage::Fragment && info.sw_stage == SwStage::Fragment,
+            !flat_offsets_valid || info.uses_dma || info.readconst_types != Info::ReadConstType::None,
+            info.pgm_hash, info.srt_info.flattened_bufsize_dw)) {
+        for (auto& buffer : info.buffers) {
+            if (buffer.buffer_type == BufferType::Flatbuf &&
+                buffer.used_types == IR::Type::U32 && !buffer.is_written) {
+                buffer.buffer_type = BufferType::UniformFlatbuf;
+            }
         }
     }
 

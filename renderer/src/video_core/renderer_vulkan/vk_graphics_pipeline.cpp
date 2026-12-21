@@ -2492,7 +2492,8 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
             }
             bindings.push_back({
                 .binding = binding++,
-                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorType = buffer.IsUniformFlatbuf() ? vk::DescriptorType::eUniformBuffer
+                                                            : vk::DescriptorType::eStorageBuffer, // PERF-GT7-938
                 .descriptorCount = 1,
                 .stageFlags = stage_bit,
             });
@@ -2568,21 +2569,31 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         static const u32 dynamic_limit = instance.GetPhysicalDevice()
                                              .getProperties()
                                              .limits.maxDescriptorSetStorageBuffersDynamic;
+        // PERF-GT7-938: dynamic storage AND uniform buffers occupy consecutive
+        // buffer slots before textures. Preserve the existing offset-key scheme.
+        static const u32 uniform_dynamic_limit = instance.GetPhysicalDevice()
+            .getProperties().limits.maxDescriptorSetUniformBuffersDynamic;
         std::array<u32, Shader::Backend::MaxDescriptorSets> counts{};
         u32 total = 0;
+        u32 uniform_total = 0;
         for (u32 set = 0; set < set_bindings.size(); ++set) {
             if (set == push_set) continue;
             for (const auto& binding : set_bindings[set]) {
-                counts[set] += binding.descriptorType == vk::DescriptorType::eStorageBuffer;
+                total += binding.descriptorType == vk::DescriptorType::eStorageBuffer;
+                uniform_total += binding.descriptorType == vk::DescriptorType::eUniformBuffer;
+                counts[set] += binding.descriptorType == vk::DescriptorType::eStorageBuffer ||
+                               binding.descriptorType == vk::DescriptorType::eUniformBuffer;
             }
-            total += counts[set];
         }
-        if (total != 0 && total <= dynamic_limit) {
+        if (total + uniform_total != 0 && total <= dynamic_limit &&
+            uniform_total <= uniform_dynamic_limit) {
             for (u32 set = 0; set < set_bindings.size(); ++set) {
                 if (counts[set] == 0 || counts[set] > 255) continue;
                 for (auto& binding : set_bindings[set]) {
                     if (binding.descriptorType == vk::DescriptorType::eStorageBuffer) {
                         binding.descriptorType = vk::DescriptorType::eStorageBufferDynamic;
+                    } else if (binding.descriptorType == vk::DescriptorType::eUniformBuffer) {
+                        binding.descriptorType = vk::DescriptorType::eUniformBufferDynamic;
                     }
                 }
                 set_dynamic_buffers[set] = static_cast<u8>(counts[set]);

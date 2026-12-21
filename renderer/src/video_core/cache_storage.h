@@ -55,7 +55,7 @@ public:
         return *Common::Singleton<DataBase>::Instance();
     }
 
-    void Open();
+    void Open(bool gt7_uniform_flat = false); // PERF-GT7-938
     /// D10: the store the old renderer fills, read-only next to the new renderer's own store.
     static DataBase& Legacy() {
         static DataBase legacy;

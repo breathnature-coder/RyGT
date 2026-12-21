@@ -54,4 +54,16 @@ inline bool Gt7HotColourRequested() {
     return false;
 #endif
 }
+// PERF-GT7-938: H plus the targeted uniform flatbuf experiment.
+inline bool Gt7UniformFlatRequested() {
+#ifdef RYTY_GPU
+    static const bool requested = [] {
+        const char* p = std::getenv("SHADGT_GT7_UNIFORM_FLAT");
+        return Gt7HotColourRequested() && p && p[0] == '1' && p[1] == 0;
+    }();
+    return requested;
+#else
+    return false;
+#endif
+}
 } // namespace Common

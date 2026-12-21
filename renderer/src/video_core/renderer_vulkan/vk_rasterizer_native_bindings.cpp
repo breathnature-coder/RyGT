@@ -1,10 +1,19 @@
 // REFACTOR-SGT-308: NativeRenderer's buffer and texture bindings, long-lived sets and late binding, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "shader_recompiler/gt7_uniform_flat.h"
 
 namespace Vulkan {
 
 namespace {
-
+// PERF-GT7-938: a mixed UBO/SSBO set still has contiguous dynamic buffer
+// bindings. Keep the original storage mapping for every other draw.
+constexpr bool DynamicBufferCandidate(vk::DescriptorType t) {
+    return t == vk::DescriptorType::eStorageBuffer || t == vk::DescriptorType::eUniformBuffer;
+}
+constexpr vk::DescriptorType DynamicBufferType(vk::DescriptorType t) {
+    return t == vk::DescriptorType::eUniformBuffer ? vk::DescriptorType::eUniformBufferDynamic
+                                                  : vk::DescriptorType::eStorageBufferDynamic;
+}
 
 // WIDE-030: the same in a copy of a shader's flattened user data (constants the shader reads
 // through user data pointers, copied when the draw was set up).
@@ -151,15 +160,23 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             case Shader::BufferType::GdsBuffer:
                 info = {Handle<VkBuffer_T>(gds->NativeHandle()), 0, gds->Size()};
                 break;
+            case Shader::BufferType::UniformFlatbuf:
             case Shader::BufferType::Flatbuf: {
                 const u32 size = static_cast<u32>(stage.flattened_ud_buf.size() * sizeof(u32));
                 if (size != 0) {
-                    const auto [buffer, offset, data] = Allocate(size, alignment);
+                    const bool uniform = desc.IsUniformFlatbuf();
+                    // PERF-GT7-938: same bytes; only zero-pad the last std140 vector.
+                    ASSERT_MSG(!uniform || size <= Shader::Gt7UniformFlat::MaxWords * 4u,
+                               "Uniform flatbuf exceeded the verified range");
+                    const u32 range = uniform ? Shader::Gt7UniformFlat::PaddedBytes(size / 4u) : size;
+                    const auto [buffer, offset, data] = Allocate(range,
+                        uniform ? std::max<u64>(alignment, r.instance.UniformMinAlignment()) : alignment);
                     std::memcpy(data, stage.flattened_ud_buf.data(), size);
+                    if (range > size) std::memset(static_cast<u8*>(data) + size, 0, range - size);
                     if (widen_flat && stage.sw_stage == Shader::SwStage::Vertex) {
                         WidenFlattened(stage.pgm_hash, reinterpret_cast<u8*>(data), size); // WIDE-030
                     }
-                    info = {buffer, offset, size};
+                    info = {buffer, offset, range};
                 }
                 if (watched) {
                     CompareFlatSources(stage); // DIAG-211 (diagnosis)
@@ -691,7 +708,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
         if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-buffer id={} stage={} program={:#x} binding={} descriptor={} special={} written={} handle={:#x} offset={} range={} direct={}",SceneTrace::Id(),u32(stage.sw_stage),stage.pgm_hash,binding.unified,buffer_index,desc.IsSpecial(),desc.is_written,reinterpret_cast<u64>(static_cast<VkBuffer>(info.buffer)),info.offset,info.range,stage.uses_direct));
         b.buffers.push_back(info);
         b.write_sets.push_back(u8(Shader::Backend::StageSet(u32(stage.sw_stage)))); // SHD-002
-        b.AppendStorageWrite(binding.unified++, in_place_storage_writes);
+        b.AppendStorageWrite(binding.unified++, in_place_storage_writes, desc.IsUniformFlatbuf());
         ++binding.buffer;
     }
     (void)compute;
@@ -1705,14 +1722,14 @@ void NativeRenderer::BindLate(PreparedDraw& p,
                 for (u32 n = 0; n < write.descriptorCount; ++n) {
                     auto info = write.pBufferInfo[n];
                     handles.push_back(u64(VkBuffer(info.buffer)));
-                    if (write.descriptorType == vk::DescriptorType::eStorageBuffer &&
+                    if (DynamicBufferCandidate(write.descriptorType) &&
                         write.dstBinding + n < dynamic && fits(info)) {
                         info.offset = 0;
                     }
                     infos.push_back(info);
                 }
-                if (write.descriptorType == vk::DescriptorType::eStorageBuffer) {
-                    update.descriptorType = vk::DescriptorType::eStorageBufferDynamic;
+                if (DynamicBufferCandidate(write.descriptorType)) {
+                    update.descriptorType = DynamicBufferType(write.descriptorType);
                 }
                 update.pBufferInfo = infos.data() + first;
             } else if (write.pImageInfo) {
@@ -2422,8 +2439,8 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
             // into a set whose layout has dynamic ones (SHADGT_DYNAMIC_BUFFER_OFFSETS=1).
             if(dynamic_buffers!=0)for(size_t u=pending->nw-writes.size();u<pending->nw;++u) {
                 auto& row=pending->writes[u];
-                if(!row.pBufferInfo || row.descriptorType!=vk::DescriptorType::eStorageBuffer)continue;
-                row.descriptorType=vk::DescriptorType::eStorageBufferDynamic;
+                if(!row.pBufferInfo || !DynamicBufferCandidate(row.descriptorType))continue;
+                row.descriptorType=DynamicBufferType(row.descriptorType);
                 auto* const infos=pending->buffers.data()+(row.pBufferInfo-pending->buffers.data()); // Stage's copies
                 for(u32 n=0;n<row.descriptorCount;++n)
                     if(row.dstBinding+n<dynamic_buffers && dynamic_offset_fits(infos[n]))infos[n].offset=0;
@@ -2435,10 +2452,10 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
             for (size_t u = updates.size() - writes.size(); u < updates.size(); ++u) {
                 auto& update = updates[u];
                 if (!update.pBufferInfo ||
-                    update.descriptorType != vk::DescriptorType::eStorageBuffer) {
+                    !DynamicBufferCandidate(update.descriptorType)) {
                     continue;
                 }
-                update.descriptorType = vk::DescriptorType::eStorageBufferDynamic;
+                update.descriptorType = DynamicBufferType(update.descriptorType);
                 const size_t first = dynamic_infos.size();
                 ASSERT_MSG(first + update.descriptorCount <= dynamic_infos.capacity(),
                            "PERF-GTS-374: more buffer writes than reserved");

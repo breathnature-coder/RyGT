@@ -124,6 +124,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_RELAXED_FLOAT|flag|Shader compiling|on, except NVIDIA drivers 600 and newer|0 = off, 1 = on|Float maths may be fused and reordered by the driver: pixel shaders compile about 10% faster on NVIDIA. On NVIDIA 600+ drivers GT7 tyres draw black with it. Own shader store.",
     // PERF-GT7-931
     // PERF-GT7-932
+    "RYGTSW1|SHADGT_GT7_UNIFORM_FLAT|flag|Shader compiling|off|1 = on, 0 = off|GT7 NVIDIA H-mode trial: bind measured static flattened constants as a uniform buffer. Separate cache; preserves original bytes.", // PERF-GT7-938
     "RYGTSW1|SHADGT_GT7_HOT_COLOUR|flag|Shader compiling|off|1 = on, 0 = off|GT7 NVIDIA F-mode trial: fully optimize seven measured ordinary vertex/fragment pairs. Separate cache; first builds may be slower.", // PERF-GT7-935
     "RYGTSW1|SHADGT_GT7_TESS_FRAGMENT|flag|Shader compiling|off|1 = on, 0 = off|GT7 NVIDIA D mode trial: allow the driver to optimize the fragment library of tessellated colour draws. Separate cache. No LTO.",
     "RYGTSW1|SHADGT_GT7_NATIVE_INPUTS|choice|Shader compiling|1 in GT7|0 = C, 1 = D, 2 = E|GT7 on NVIDIA. D uses verified perspective inputs. E also handles more interpolation sites and reuses vectors per block. Separate shader stores.",

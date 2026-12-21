@@ -67,8 +67,18 @@ internal static class GT7Lows
         options["SHADGT_PARALLEL_RECORDING"] = "0";
         options["SHADGT_PRECOMPILE_LIBRARIES_ONLY"] = "0";
         options["SHADGT_GT7_HOT_COLOUR"] = enable ? "1" : "0";
+        options["SHADGT_GT7_UNIFORM_FLAT"] = "0";
         return options;
     }
+#if GT7_UNIFORM_FLAT
+    // PERF-GT7-938: both arms keep H; only the uniform flatbuf switch differs.
+    internal static Dictionary<string,string> UniformFlatProfile(bool enable)
+    {
+        var options = HotColourProfile(true);
+        options["SHADGT_GT7_UNIFORM_FLAT"] = enable ? "1" : "0";
+        return options;
+    }
+#endif
 #endif
 #if GT7_PASS_PROFILE
     // DIAG-GT7-934: both arms keep the F rendering path and cache. Only sparse sampling differs.
@@ -424,7 +434,13 @@ internal static class GT7Lows
     {
         if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("请以普通用户启动，避免游戏继承管理员权限。");
-#if GT7_HOT_COLOUR
+#if GT7_UNIFORM_FLAT
+        Console.WriteLine("GT7  |  Release I  |  蓝月湾 90 秒  |  938");
+        Console.WriteLine("I  常量缓冲区优化并采样    H  原路径并采样");
+        Console.WriteLine("P  仅试跑 I，不采样        R  补采运行中的游戏");
+        Console.WriteLine("保留 4K TV、1.3 倍细节距离、比赛动态模糊和 60 帧，关闭内外帧生成。");
+        Console.WriteLine("I 使用独立缓存。完成着色器编译并预热两圈后，按一次 Ctrl+F7。");
+#elif GT7_HOT_COLOUR
         Console.WriteLine("GT7  |  Release H  |  蓝月湾 90 秒  |  935");
         Console.WriteLine("H  热点颜色管线整体优化并采样    F  原渲染路径并采样");
         Console.WriteLine("P  仅试跑 H，不采样        R  补采运行中的游戏");
@@ -474,7 +490,11 @@ internal static class GT7Lows
             using (var game = Game()) Capture(game, "R");
             return;
         }
-#if GT7_HOT_COLOUR
+#if GT7_UNIFORM_FLAT
+        if (key != ConsoleKey.I && key != ConsoleKey.H && key != ConsoleKey.P) return;
+        string arm = key == ConsoleKey.H ? "H" : "I";
+        var options = UniformFlatProfile(arm == "I");
+#elif GT7_HOT_COLOUR
         if (key != ConsoleKey.H && key != ConsoleKey.F && key != ConsoleKey.P) return;
         string arm = key == ConsoleKey.F ? "F" : "H";
         var options = HotColourProfile(arm == "H");

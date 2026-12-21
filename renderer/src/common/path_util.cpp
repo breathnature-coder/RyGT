@@ -158,7 +158,9 @@ static auto UserPaths = [] {
     // FIX-SGT-924: keep the test renderer's packed stores and pruning away from the
     // December 3 / phase-21 loose files. Keep the same parent for game detection.
     // PERF-GT7-930: keep a cold D cache separate from the existing C cache.
-    if (Common::Gt7HotColourRequested()) { // PERF-GT7-935: isolate H's warm-up and compiled pipeline cache
+    if (Common::Gt7UniformFlatRequested()) { // PERF-GT7-938: separate UBO metadata and binaries
+        create_path(PathType::CacheDir, user_dir.parent_path() / "shaders-4ktv-i");
+    } else if (Common::Gt7HotColourRequested()) { // PERF-GT7-935: isolate H's warm-up and compiled pipeline cache
         create_path(PathType::CacheDir, user_dir.parent_path() / "shaders-4ktv-h");
     } else if (Common::Gt7TessFragmentRequested()) { // PERF-GT7-932
         create_path(PathType::CacheDir, user_dir.parent_path() / "shaders-4ktv-f");

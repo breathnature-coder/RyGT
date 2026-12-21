@@ -13,6 +13,7 @@
 
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/gt7_native_inputs.h"
+#include "shader_recompiler/gt7_uniform_flat.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/value.h"
 #include "shader_recompiler/profile.h"
@@ -192,14 +193,29 @@ public:
         return OpAccessChain(result_type, shared_mem, index);
     }
 
+    // PERF-GT7-938: all observed accesses are literal dwords. Emit literal
+    // std140 vector/component indices, not two extra ALU operations per load.
+    Id EmitFlatbufferLoad(u32 offset) {
+        const auto& flat = buffers[flatbuf_index];
+        if (flat.buffer_type == BufferType::UniformFlatbuf) {
+            const auto [id, pointer] = flat.Alias(PointerType::U32);
+            return OpLoad(U32[1], OpAccessChain(pointer, id, u32_zero_value,
+                ConstU32(Gt7UniformFlat::VectorIndex(offset)),
+                ConstU32(Gt7UniformFlat::Component(offset))));
+        }
+        return EmitFlatbufferLoad(ConstU32(offset));
+    }
     Id EmitFlatbufferLoad(Id flatbuf_offset) {
-        const auto& flatbuf_buffer{buffers[flatbuf_index]};
-        ASSERT(flatbuf_buffer.binding >= 0 && flatbuf_buffer.buffer_type == BufferType::Flatbuf);
-        const auto [flatbuf_buffer_id, flatbuf_pointer_type] =
-            flatbuf_buffer.aliases[u32(PointerType::U32)];
-        const auto ptr{
-            OpAccessChain(flatbuf_pointer_type, flatbuf_buffer_id, u32_zero_value, flatbuf_offset)};
-        return OpLoad(U32[1], ptr);
+        const auto& flat = buffers[flatbuf_index];
+        ASSERT(flat.binding >= 0);
+        const auto [id, pointer] = flat.Alias(PointerType::U32);
+        if (flat.buffer_type == BufferType::UniformFlatbuf) {
+            const Id vec = OpShiftRightLogical(U32[1], flatbuf_offset, ConstU32(2));
+            const Id comp = OpBitwiseAnd(U32[1], flatbuf_offset, ConstU32(3));
+            return OpLoad(U32[1], OpAccessChain(pointer, id, u32_zero_value, vec, comp));
+        }
+        ASSERT(flat.buffer_type == BufferType::Flatbuf);
+        return OpLoad(U32[1], OpAccessChain(pointer, id, u32_zero_value, flatbuf_offset));
     }
 
     Info& info;

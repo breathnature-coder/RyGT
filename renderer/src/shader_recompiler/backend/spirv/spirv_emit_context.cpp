@@ -242,14 +242,9 @@ EmitContext::SpirvAttribute EmitContext::GetAttributeInfo(AmdGpu::NumberFormat f
 
 Id EmitContext::GetBufferSize(const u32 sharp_idx) {
     // Can this be done with memory access? Like we do now with ReadConst
-    const auto& srt_flatbuf = buffers[flatbuf_index];
-    ASSERT(srt_flatbuf.buffer_type == BufferType::Flatbuf);
-    const auto [id, pointer_type] = srt_flatbuf.Alias(PointerType::U32);
-
-    const auto rsrc1{
-        OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, ConstU32(sharp_idx + 1)))};
-    const auto rsrc2{
-        OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, ConstU32(sharp_idx + 2)))};
+    // PERF-GT7-938: the same dwords for both storage and uniform flatbuffers.
+    const auto rsrc1{EmitFlatbufferLoad(sharp_idx + 1)};
+    const auto rsrc2{EmitFlatbufferLoad(sharp_idx + 2)};
 
     const auto stride{OpBitFieldUExtract(U32[1], rsrc1, ConstU32(16u), ConstU32(14u))};
     const auto num_records{rsrc2};
@@ -1106,7 +1101,7 @@ void EmitContext::DefineBuffers() {
             desc.buffer_type == BufferType::SharedMemory || buf_sharp.mtype == 3;
 
         // Set indexes for special buffers.
-        if (desc.buffer_type == BufferType::Flatbuf) {
+        if (desc.IsFlatbuf()) {
             flatbuf_index = buffers.size();
         } else if (desc.buffer_type == BufferType::BdaPagetable) {
             bda_pagetable_index = buffers.size();
@@ -1118,6 +1113,25 @@ void EmitContext::DefineBuffers() {
 
         // Define aliases depending on the shader usage.
         auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
+        if (desc.IsUniformFlatbuf()) {
+            // PERF-GT7-938: std140 array of uvec4 requires no optional scalar-layout feature.
+            // Every dword still resides at word*4; the upload pads just the last vector.
+            const auto count = Gt7UniformFlat::Vectors(info.srt_info.flattened_bufsize_dw);
+            ASSERT(count != 0 && count <= Gt7UniformFlat::MaxWords / 4);
+            const Id array = TypeArray(U32[4], ConstU32(count));
+            const Id block = TypeStruct(array);
+            Decorate(array, spv::Decoration::ArrayStride, 16U);
+            Decorate(block, spv::Decoration::Block);
+            MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
+            const auto storage = spv::StorageClass::Uniform;
+            const Id id = AddGlobalVariable(TypePointer(storage, block), storage);
+            Decorate(id, spv::Decoration::Binding, binding.unified++);
+            Decorate(id, spv::Decoration::DescriptorSet, Backend::StageSet(u32(sw_stage)));
+            Name(id, "srt_flatbuf_uniform");
+            interfaces.push_back(id);
+            spv_buffer.Alias(PointerType::U32) = {id, TypePointer(storage, U32[1])};
+            continue;
+        }
         if (True(desc.used_types & IR::Type::U64)) {
             spv_buffer.Alias(PointerType::U64) =
                 DefineBuffer(desc.is_written, is_coherent, 3, desc.buffer_type, U64);

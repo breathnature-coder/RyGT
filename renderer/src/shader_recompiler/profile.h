@@ -110,6 +110,7 @@ struct Profile {
     bool manual_interp_mov_only{};
     bool gt7_native_inputs{}; // PERF-GT7-930: NVIDIA KHR path
     bool gt7_extended_inputs{}; // PERF-GT7-931: E only
+    bool gt7_uniform_flat{}; // PERF-GT7-938: native NVIDIA, measured shaders only
     bool needs_lds_barriers{};
     /// FIX-188: #65's Intel Arc translation (memory-only compute barriers, 64-bit shared memory
     /// as two 32-bit halves); other GPUs keep the translation they had before it.

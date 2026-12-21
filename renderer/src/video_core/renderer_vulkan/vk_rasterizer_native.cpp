@@ -27,12 +27,14 @@ void NativeRenderer::DrawBindings::PrepareDescriptorKeys(const Pipeline& pipelin
     key_layout = pipeline.GetLayout();
 }
 
-void NativeRenderer::DrawBindings::AppendStorageWrite(u32 slot, bool in_place) {
+void NativeRenderer::DrawBindings::AppendStorageWrite(u32 slot, bool in_place, bool uniform) {
+    // PERF-GT7-938: serialized buffer kind controls both shader and write.
+    const auto type = uniform ? vk::DescriptorType::eUniformBuffer : vk::DescriptorType::eStorageBuffer;
     if (in_place) {
         auto& write = writes.emplace_back();
         write.dstBinding = slot;
         write.descriptorCount = 1;
-        write.descriptorType = vk::DescriptorType::eStorageBuffer;
+        write.descriptorType = type;
         write.pBufferInfo = &buffers.back();
         return;
     }
@@ -41,7 +43,7 @@ void NativeRenderer::DrawBindings::AppendStorageWrite(u32 slot, bool in_place) {
         .dstBinding = slot,
         .dstArrayElement = 0,
         .descriptorCount = 1,
-        .descriptorType = vk::DescriptorType::eStorageBuffer,
+        .descriptorType = type,
         .pBufferInfo = &buffers.back(),
     });
 }

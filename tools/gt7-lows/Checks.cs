@@ -57,6 +57,17 @@ class Checks
                 hot["SHADGT_PRECOMPILE_LIBRARIES_ONLY"] == "0");
         Require(!hot.ContainsKey("SHADGT_DIAG_GT7_PASS_PROFILE"));
         Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_GT7_HOT_COLOUR=0"}, hot));
+#if GT7_UNIFORM_FLAT
+        var uniform = GT7Lows.UniformFlatProfile(true);
+        var storage = GT7Lows.UniformFlatProfile(false);
+        Require(uniform.Count == storage.Count &&
+                uniform.Keys.Where(k => uniform[k] != storage[k]).Single() == "SHADGT_GT7_UNIFORM_FLAT");
+        Require(storage.Keys.All(k => storage[k] == hot[k]));
+        Require(uniform["SHADGT_GT7_UNIFORM_FLAT"] == "1" && storage["SHADGT_GT7_UNIFORM_FLAT"] == "0");
+        Require(uniform["SHADGT_GT7_HOT_COLOUR"] == "1" && uniform["SHADGT_PARALLEL_RECORDING"] == "0");
+        Require(!uniform.ContainsKey("SHADGT_DIAG_GT7_PASS_PROFILE") && GT7Lows.CaptureSeconds == 90);
+        Reject<InvalidOperationException>(() => GT7Lows.CheckOverrides(new [] {"env=1|SHADGT_GT7_UNIFORM_FLAT=0"}, uniform));
+#endif
 #endif
 #if GT7_PASS_PROFILE
         // DIAG-GT7-933: one experimental option, QPC-aligned raw capture.

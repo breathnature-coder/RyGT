@@ -108,6 +108,7 @@ enum class BufferType : u8 {
     SharedMemory,
     ClipPlanes,
     DirectTable, // D2: per-draw guest addresses of the direct buffers + page table
+    UniformFlatbuf, // PERF-GT7-938: same data, uniform descriptor and std140 uvec4 layout
 };
 
 struct BufferResource {
@@ -136,6 +137,9 @@ struct BufferResource {
     bool IsDirectCandidate() const noexcept {
         return buffer_type == BufferType::Guest && !is_written && !is_formatted;
     }
+
+    bool IsUniformFlatbuf() const noexcept { return buffer_type == BufferType::UniformFlatbuf; }
+    bool IsFlatbuf() const noexcept { return buffer_type == BufferType::Flatbuf || IsUniformFlatbuf(); }
 
     bool IsSpecial() const noexcept {
         return buffer_type != BufferType::Guest;

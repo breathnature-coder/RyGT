@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: Rasterizer's resource, vertex, index and buffer binding, moved from vk_rasterizer.cpp.
+#include "shader_recompiler/gt7_uniform_flat.h" // PERF-GT7-938
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 
 namespace Vulkan {
@@ -853,13 +854,27 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 ctx->needs_barrier |=
                     runtime.IsBufferAccessed(gds_buf, 0, gds_buf->SizeBytes(), desc.is_written);
                 ctx->bound_buffers.emplace_back(gds_buf, 0, gds_buf->SizeBytes(), desc.is_written);
-            } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
+            } else if (desc.IsFlatbuf()) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
                 const u32 ubo_size = stage.flattened_ud_buf.size() * sizeof(u32);
-                const u64 offset =
-                    vk_buffer.Copy(stage.flattened_ud_buf.data(), ubo_size, alignment);
+                u32 range = ubo_size;
+                u64 offset;
+                if (desc.IsUniformFlatbuf()) {
+                    ASSERT_MSG(ubo_size <= Shader::Gt7UniformFlat::MaxWords * 4u,
+                               "Uniform flatbuf exceeded the verified range");
+                    range = Shader::Gt7UniformFlat::PaddedBytes(ubo_size / 4u);
+                    const auto [data, at] = vk_buffer.Map(
+                        range, std::max<u64>(alignment, instance.UniformMinAlignment()));
+                    ASSERT(data);
+                    std::memcpy(data, stage.flattened_ud_buf.data(), ubo_size);
+                    std::memset(data + ubo_size, 0, range - ubo_size);
+                    vk_buffer.Commit();
+                    offset = at;
+                } else {
+                    offset = vk_buffer.Copy(stage.flattened_ud_buf.data(), ubo_size, alignment);
+                }
                 RefreshGpuWrittenConstants(stage, vk_buffer, offset);
-                ctx->buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
+                ctx->buffer_infos.emplace_back(vk_buffer.Handle(), offset, range);
             } else if (desc.buffer_type == Shader::BufferType::ClipPlanes) {
                 // Permutations compiled without enabled planes never read the buffer, so the
                 // declared binding is satisfied with a null descriptor instead of a copy.
@@ -1241,7 +1256,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         set_write.dstBinding = binding.unified++;
         set_write.dstArrayElement = 0;
         set_write.descriptorCount = 1;
-        set_write.descriptorType = vk::DescriptorType::eStorageBuffer;
+        set_write.descriptorType = desc.IsUniformFlatbuf() ? vk::DescriptorType::eUniformBuffer
+                                                           : vk::DescriptorType::eStorageBuffer; // PERF-GT7-938
         set_write.pBufferInfo = &ctx->buffer_infos.back();
         ++binding.buffer;
     }

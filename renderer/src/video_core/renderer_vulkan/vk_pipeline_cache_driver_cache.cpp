@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: PipelineCache's construction, destruction and the driver cache, moved from vk_pipeline_cache.cpp.
 #include "video_core/shader_store_prune.h"
 #include "common/gt7_input_mode.h"
+#include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
 
 namespace Vulkan {
@@ -368,6 +369,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                               instance.GetDriverID() == vk::DriverId::eNvidiaProprietary &&
                               !Shader::InterpByAttribute(),
         .gt7_extended_inputs = Common::Gt7NativeInputMode() == 2, // PERF-GT7-931
+        .gt7_uniform_flat = Common::Gt7UniformFlatRequested() && NativeModeRequested() &&
+                            instance.GetDriverID() == vk::DriverId::eNvidiaProprietary &&
+                            !instance.IsShaderObjectEnabled(), // PERF-GT7-938
         // FIX-SGT-139: GCN code leaves out the shared memory barriers of a 64-thread workgroup,
         // one wave there. RX 7000/9000 on AMD's driver (LLPC) need them too, though their compute
         // runs 64 wide (RyGT #92: GT7 sky flicker on an RX 9050, gone with them); so do they on
@@ -388,6 +392,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
     };
+    if (Common::Gt7UniformFlatRequested()) { // PERF-GT7-938: one startup indicator, no frame logging
+        LOG_INFO(Render_Vulkan, "PERF-GT7-938: uniform flatbuf {}",
+                 profile.gt7_uniform_flat ? "active" : "inactive");
+    }
     if (SingleSampleBarycentricRequested() && instance.GetVendorID() == 0x1002) { // FIX-GT7-061
         LOG_WARNING(Render_Vulkan, "AMD-BARY: single-sample compiler path enabled; KHR {}",
                     profile.supports_fragment_shader_barycentric);
@@ -540,7 +548,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             LOG_WARNING(Render_Vulkan, "PERF-032: the shader store is not used with an archived "
                                        "pipeline cache (pipeline_cache_archived)");
         } else {
-            Storage::DataBase::Instance().Open();
+            Storage::DataBase::Instance().Open(profile.gt7_uniform_flat);
             use_stored_shaders = Storage::DataBase::Instance().IsOpened();
             if (use_stored_shaders) LoadElseScopeFixed();
             if (pretranslate_wanted && use_stored_shaders) { // PERF-GT7-117

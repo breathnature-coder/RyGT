@@ -282,7 +282,7 @@ private:
         std::array<std::vector<vk::WriteDescriptorSet>, Shader::Backend::MaxDescriptorSets> grouped_storage;
         std::array<std::span<const vk::WriteDescriptorSet>, Shader::Backend::MaxDescriptorSets> grouped_writes{};
         bool groups_ready = false;
-        void AppendStorageWrite(u32 slot, bool in_place);
+        void AppendStorageWrite(u32 slot, bool in_place, bool uniform = false); // PERF-GT7-938
         void PrepareWriteGroups();
         std::array<PreparedDescriptorKey, Shader::Backend::MaxDescriptorSets> descriptor_keys;
         vk::PipelineLayout key_layout{};

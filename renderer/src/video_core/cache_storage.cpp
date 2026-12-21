@@ -185,7 +185,7 @@ std::string BlobFileName(BlobType type, const std::string& name) {
     return std::filesystem::path{name}.replace_extension(GetBlobFileExtension(type)).string();
 }
 
-void DataBase::Open() {
+void DataBase::Open(bool gt7_uniform_flat) {
     if (opened) {
         return;
     }
@@ -325,6 +325,9 @@ void DataBase::Open() {
                     parts += ", gt7 native inputs v2";
                 } else if (Common::Gt7NativeInputsRequested()) { // PERF-GT7-930
                     parts += ", gt7 native inputs v1";
+                }
+                if (Common::Gt7UniformFlatRequested()) { // PERF-GT7-938: changed descriptor and SPIR-V
+                    parts += gt7_uniform_flat ? ", gt7 uniform flat v1" : ", gt7 uniform flat inactive";
                 }
                 if (Shader::InterpByAttribute()) {
                     parts += ", interp by attribute (switch)";

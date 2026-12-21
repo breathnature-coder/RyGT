@@ -129,6 +129,7 @@ static u64 SwitchesHash() {
         "FP32_IMAGE_ATOMICS", "FP64_IMMEDIATES", "FRAGMENT_IN_PLACE", "GARBAGE_VSHARP_PLAIN",
         "GT7_NATIVE_INPUTS", // PERF-GT7-931: C/D/E use different stores
         "GT7_TESS_FRAGMENT", // PERF-GT7-932: split fragment library
+        "GT7_UNIFORM_FLAT", // PERF-GT7-938: UBO translation and pipeline layout
         "GT7_HOT_COLOUR", // PERF-GT7-935: targeted whole optimized pipelines
         "HDR_PAPER_WHITE_NITS", "INTERP_BY_ATTRIBUTE", "INVARIANT_POSITION", "LANE_READ_UNBRANCH",
         "LDS_BARRIERS", "LEARNED_DIRECT", "MANUAL_INTERP", "MANUAL_INTERP_ALL", "MED3_NAN",
