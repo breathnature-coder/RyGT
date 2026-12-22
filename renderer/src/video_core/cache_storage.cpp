@@ -245,7 +245,7 @@ void DataBase::Open(bool gt7_uniform_flat) {
                             : "RyGT shader store 3 (FIX-215/216 MED3, MIN3, MAX3 NaN on AMD)"} +
             (order_env && *order_env ? fmt::format(", SHADGT_AMD_VERTEX_ORDER={}", order_env[0])
                                      : std::string{}) +
-            [] {
+            [gt7_uniform_flat] { // FIX-GT7-940: keep the actual active UBO policy in the cache key.
                 // AMD-313, AMD-306, AMD-307, AMD-308: the switches that change translations.
                 // FIX-SGT-281: a confirmed report: pipelines from a store translated before
                 // PR #195 compile slower than from one translated since. Every store made before

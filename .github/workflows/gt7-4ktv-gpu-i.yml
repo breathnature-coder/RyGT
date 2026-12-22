@@ -149,7 +149,7 @@ jobs:
           if ((& git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Source mismatch' }
           git config core.longpaths true
           . ./ci/setup-hosted-windows.ps1
-          & ./ci/build-windows.ps1 -Target Renderer -Flavor Release
+          & ./ci/build-windows.ps1 -Target Renderer -Flavor Release -KeepGoing
           $renderer = 'artifacts/renderer/libSceVideoOut.prx'
           if (!(Test-Path $renderer -PathType Leaf)) { throw 'Renderer not built' }
           if ((Get-Content -Raw artifacts/renderer/RYGT-COMMIT.txt).Trim() -cne $env:GITHUB_SHA) {

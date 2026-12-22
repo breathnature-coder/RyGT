@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][ValidateSet('Launcher','Renderer','Runtime','Tools')][string]$Target, [ValidateSet('Release','Diagnostics','GpuProfile')][string]$Flavor='Release')
+param([Parameter(Mandatory=$true)][ValidateSet('Launcher','Renderer','Runtime','Tools')][string]$Target, [ValidateSet('Release','Diagnostics','GpuProfile')][string]$Flavor='Release', [switch]$KeepGoing)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 Set-Location (Split-Path $PSScriptRoot -Parent)
@@ -215,7 +215,11 @@ int rygt_ndebug_probe(void) { return 0; }
         ryty_zlib='libSceZlib.prx'; ryty_discmap='libSceDiscMap.prx'; ryty_screenshot='libSceScreenShot.prx'; ryty_np='libSceNpAuth.prx' }
     # FEAT-GTS-280: ryty-feel-test, the launcher's HD rumble Test buttons, packaged in tools\.
     $rendererTools = [ordered]@{ ryty_feel_test='ryty-feel-test.exe' }
-    Invoke-Checked 'cmake' (@('--build',"$source/Build/ci",'--target','ryty_gpu') + @($rendererLibraries.Keys) + @($rendererTools.Keys) + @('--parallel','2'))
+    # FIX-GT7-940: for the experimental I build, collect independent compiler errors in one run.
+    # Ninja still returns a failure code; Invoke-Checked prevents packaging a failed build.
+    $rendererBuildArgs = @('--build',"$source/Build/ci",'--target','ryty_gpu') + @($rendererLibraries.Keys) + @($rendererTools.Keys) + @('--parallel','2')
+    if ($KeepGoing) { $rendererBuildArgs += @('--','-k','0') }
+    Invoke-Checked 'cmake' $rendererBuildArgs
     foreach ($library in @($rendererLibraries.Values) + @($rendererTools.Values)) {
         $built = @(Get-ChildItem "$source/Build/ci" -Recurse -Filter $library)
         if ($built.Count -ne 1) { throw "Expected exactly one renderer-built $library (found $($built.Count))" }
