@@ -195,10 +195,12 @@ public:
 
     // PERF-GT7-938: all observed accesses are literal dwords. Emit literal
     // std140 vector/component indices, not two extra ALU operations per load.
+    // FIX-GT7-939: index aliases directly here (deduced-return Alias is defined later);
+    // use unsigned literals for the scalar ConstU32 overload.
     Id EmitFlatbufferLoad(u32 offset) {
         const auto& flat = buffers[flatbuf_index];
         if (flat.buffer_type == BufferType::UniformFlatbuf) {
-            const auto [id, pointer] = flat.Alias(PointerType::U32);
+            const auto [id, pointer] = flat.aliases[u32(PointerType::U32)];
             return OpLoad(U32[1], OpAccessChain(pointer, id, u32_zero_value,
                 ConstU32(Gt7UniformFlat::VectorIndex(offset)),
                 ConstU32(Gt7UniformFlat::Component(offset))));
@@ -208,10 +210,10 @@ public:
     Id EmitFlatbufferLoad(Id flatbuf_offset) {
         const auto& flat = buffers[flatbuf_index];
         ASSERT(flat.binding >= 0);
-        const auto [id, pointer] = flat.Alias(PointerType::U32);
+        const auto [id, pointer] = flat.aliases[u32(PointerType::U32)];
         if (flat.buffer_type == BufferType::UniformFlatbuf) {
-            const Id vec = OpShiftRightLogical(U32[1], flatbuf_offset, ConstU32(2));
-            const Id comp = OpBitwiseAnd(U32[1], flatbuf_offset, ConstU32(3));
+            const Id vec = OpShiftRightLogical(U32[1], flatbuf_offset, ConstU32(2u));
+            const Id comp = OpBitwiseAnd(U32[1], flatbuf_offset, ConstU32(3u));
             return OpLoad(U32[1], OpAccessChain(pointer, id, u32_zero_value, vec, comp));
         }
         ASSERT(flat.buffer_type == BufferType::Flatbuf);
