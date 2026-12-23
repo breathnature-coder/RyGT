@@ -2,6 +2,7 @@
 // DIAG-GT7-934: sample entire serial frames, not just their first four lists.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstddef>
 namespace Vulkan::Gt7PassProfile {
@@ -18,6 +19,35 @@ inline constexpr bool Sample(std::uint64_t frame, bool enabled, bool in_race,
 inline constexpr bool Detailed(std::uint64_t frame) noexcept {
     return (frame / Interval) % 4 < 2;
 }
+// DIAG-GT7-941: leave half of detailed frames as timestamp-only controls.
+// Probe both parities of the checkerboard, without sampling a fixed draw ordinal.
+inline constexpr std::uint32_t WorkLimit = 2048;
+constexpr bool WorkFrame(std::uint64_t frame) noexcept {
+    const auto slot = frame / Interval % 8;
+    return frame != 0 && frame % Interval == 0 && (slot == 0 || slot == 5);
+}
+constexpr bool WorkTarget(unsigned width, unsigned height, unsigned layers, bool colour,
+                          bool vertex, bool fragment, bool tessellation, bool geometry) noexcept {
+    return width == 1920 && height == 2160 && layers == 1 && colour && vertex &&
+           fragment && !tessellation && !geometry;
+}
+struct Pair {
+    std::uint64_t vs, ps;
+    constexpr bool operator<(const Pair& b) const noexcept {
+        return vs < b.vs || (vs == b.vs && ps < b.ps);
+    }
+};
+// Vulkan returns enabled statistics in increasing bit order.
+using WorkRow = std::array<std::uint64_t, 6>;
+struct Work {
+    WorkRow counters{};
+    std::uint32_t calls{}, empty{};
+    constexpr void Add(const WorkRow& row) noexcept {
+        ++calls;
+        empty += row[0] == 0;
+        for (unsigned i = 0; i < row.size(); ++i) counters[i] += row[i];
+    }
+};
 inline constexpr std::uint32_t Capacity(std::uint32_t used, std::uint32_t lists,
                                          bool detailed) noexcept {
     if (lists >= ListsPerFrame || used > Queries - 2) return 0;

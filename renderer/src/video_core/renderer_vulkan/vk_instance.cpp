@@ -1237,6 +1237,9 @@ bool Instance::CreateDevice() {
                 .wideLines = features.wideLines,
                 .multiViewport = features.multiViewport,
                 .samplerAnisotropy = features.samplerAnisotropy,
+#ifdef SHADGT_GT7_GPU_PROFILE
+                .pipelineStatisticsQuery = features.pipelineStatisticsQuery, // DIAG-GT7-941
+#endif
                 .vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics,
                 .fragmentStoresAndAtomics = features.fragmentStoresAndAtomics,
                 .shaderImageGatherExtended = features.shaderImageGatherExtended,

@@ -1,6 +1,9 @@
 // REFACTOR-SGT-308: NativeRenderer's command lists, rendering passes, barriers and GPU timing, moved from vk_rasterizer_native.cpp.
 #include <atomic>
 #include "video_core/renderer_vulkan/gt7_pass_profile_policy.h"
+#ifdef SHADGT_GT7_GPU_PROFILE
+#include <map>
+#endif
 
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
@@ -431,6 +434,27 @@ void NativeRenderer::GpuTimeBegin(Stream& s) {
             });
             if (result == vk::Result::eSuccess) batch->pool = made;
         }
+        // DIAG-GT7-941: one bounded pool, reset outside rendering before the first list.
+        if (batch->pool && Gt7PassProfile::WorkFrame(frame) && r.instance.WorkCountersAvailable()) {
+            if (!work_pools.empty()) {
+                batch->work_pool = work_pools.back();
+                work_pools.pop_back();
+            } else if (gpu_profile_pending.size() < Gt7PassProfile::Pools) {
+                using Stat = vk::QueryPipelineStatisticFlagBits;
+                const auto [status, made] = r.instance.GetDevice().createQueryPool(vk::QueryPoolCreateInfo{
+                    .queryType = vk::QueryType::ePipelineStatistics,
+                    .queryCount = Gt7PassProfile::WorkLimit,
+                    .pipelineStatistics = Stat::eInputAssemblyVertices | Stat::eInputAssemblyPrimitives |
+                        Stat::eVertexShaderInvocations | Stat::eClippingInvocations |
+                        Stat::eClippingPrimitives | Stat::eFragmentShaderInvocations,
+                });
+                if (status == vk::Result::eSuccess) batch->work_pool = made;
+            }
+            if (batch->work_pool) {
+                batch->pairs.reserve(Gt7PassProfile::WorkLimit);
+                s.cmd.resetQueryPool(batch->work_pool, 0, Gt7PassProfile::WorkLimit);
+            }
+        }
         gpu_profile_active = std::move(batch);
     }
     auto& batch = *gpu_profile_active;
@@ -621,10 +645,59 @@ void NativeRenderer::GpuProfileCoverage(const GpuProfileFrame& batch, u32 valid)
         batch.bins[0], batch.bins[1], batch.bins[2], batch.bins[3], batch.bins[4], batch.bins[5]);
 }
 
+// DIAG-GT7-941: never wait on a query. A truncated frame or failed read cannot produce
+// a plausible partial total. Keep the G2 prefix so the extractor needs no full game log.
+void NativeRenderer::CollectWork(const GpuProfileFrame& batch) {
+    if (!Gt7PassProfile::WorkFrame(batch.frame)) return;
+    using namespace Gt7PassProfile;
+    const u32 count = static_cast<u32>(batch.pairs.size());
+    bool valid = batch.work_pool && count == batch.eligible;
+    std::vector<WorkRow> rows(count);
+    if (valid && count) {
+        valid = r.instance.GetDevice().getQueryPoolResults(
+            batch.work_pool, 0, count, rows.size() * sizeof(WorkRow), rows.data(),
+            sizeof(WorkRow), vk::QueryResultFlagBits::e64) == vk::Result::eSuccess;
+    }
+    LOG_WARNING(Render_Vulkan,
+        "DIAG-GT7-934-STATS frame={} available={} pool={} eligible={} queried={} valid={}",
+        batch.frame, r.instance.WorkCountersAvailable(), bool(batch.work_pool),
+        batch.eligible, count, valid);
+    if (!valid || !count) return;
+    std::map<Gt7PassProfile::Pair, Gt7PassProfile::Work> by_pair;
+    Gt7PassProfile::Work total;
+    for (u32 i = 0; i < count; ++i) {
+        by_pair[batch.pairs[i]].Add(rows[i]);
+        total.Add(rows[i]);
+    }
+    const auto report = [&](Gt7PassProfile::Pair pair, const Gt7PassProfile::Work& work, bool all) {
+        const auto& v = work.counters;
+        LOG_WARNING(Render_Vulkan,
+            "DIAG-GT7-934-WORK frame={} all={} vs={:#x} ps={:#x} calls={} zero_ia={} "
+            "ia_vertices={} ia_primitives={} vs_calls={} clip_in={} clip_out={} fs_calls={}",
+            batch.frame, all, pair.vs, pair.ps, work.calls, work.empty,
+            v[0], v[1], v[2], v[3], v[4], v[5]);
+    };
+    report({}, total, true);
+    // Bound log traffic even when many unique shader variants are present.
+    using Item = std::pair<Gt7PassProfile::Pair, Gt7PassProfile::Work>;
+    std::vector<Item> ranked(by_pair.begin(), by_pair.end());
+    for (const unsigned column : {2u, 5u}) {
+        std::ranges::sort(ranked, [column](const Item& a, const Item& b) {
+            return a.second.counters[column] > b.second.counters[column];
+        });
+        for (size_t i = 0; i < std::min<size_t>(6, ranked.size()); ++i) {
+            auto& item = by_pair.at(ranked[i].first);
+            if (item.calls) report(ranked[i].first, item, false);
+            item.calls = 0; // already logged
+        }
+    }
+}
+
 void NativeRenderer::GpuProfileSeal() {
     auto batch = std::move(gpu_profile_active);
     if (!batch->pool || batch->lists.empty()) {
         GpuProfileCoverage(*batch, 0);
+        if (batch->work_pool) work_pools.push_back(batch->work_pool);
         if (batch->pool) gpu_timing_pools.push_back(batch->pool);
         return;
     }
@@ -660,6 +733,8 @@ void NativeRenderer::GpuTimeCollect() {
             }
         }
         GpuProfileCoverage(batch, valid);
+        CollectWork(batch); // DIAG-GT7-941: the last tick is free
+        if (batch.work_pool) work_pools.push_back(batch.work_pool);
         gpu_timing_pools.push_back(batch.pool);
         gpu_profile_pending.pop_front();
     }

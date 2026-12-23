@@ -4153,6 +4153,32 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         const CmdBuf cmdbuf{Ctx().stream.cmd}; // GT7-UW: the HUD list's when it is swapped in
         const OcclusionScope occlusion_scope{*this, regs}; // FIX-SGT-314
         if (indirect) {
+#ifdef SHADGT_GT7_GPU_PROFILE
+            // DIAG-GT7-941: physical counts for the main indirect colour path. Enclose
+            // just the draw commands, inside the same rendering and occlusion scopes.
+            const auto& stream = Ctx().stream;
+            if (stream.gpu_timing && !stream.wrapped_list && gpu_profile_active &&
+                gpu_profile_active->work_pool && stream.gpu_timing->frame == gpu_profile_active->frame) {
+                const auto& stages = pipeline->GetStages();
+                const auto* vertex = stages[u32(Shader::SwStage::Vertex)];
+                const auto* pixel = stages[u32(Shader::SwStage::Fragment)];
+                const auto& target = targets.state;
+                if (Gt7PassProfile::WorkTarget(target.width, target.height, target.num_layers,
+                        target.num_color_attachments != 0, vertex != nullptr, pixel != nullptr,
+                        stages[u32(Shader::SwStage::TessellationEval)] != nullptr,
+                        stages[u32(Shader::SwStage::Geometry)] != nullptr)) {
+                    auto& batch = *gpu_profile_active;
+                    const u32 query = batch.eligible++;
+                    if (query < Gt7PassProfile::WorkLimit) {
+                        batch.pairs.push_back({vertex->pgm_hash, pixel->pgm_hash});
+                        cmdbuf.beginQuery(batch.work_pool, query);
+                        RecordIndirect(*indirect, *arguments, is_indexed);
+                        cmdbuf.endQuery(batch.work_pool, query);
+                        return;
+                    }
+                }
+            }
+#endif
             RecordIndirect(*indirect, *arguments, is_indexed); // NAT-161
             return;
         }

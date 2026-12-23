@@ -13,6 +13,9 @@
 // NAT-100: native mode (SHADGT_NATIVE=1, ryGT builds); see vk_rasterizer_native.cpp.
 
 #pragma once
+#ifdef SHADGT_GT7_GPU_PROFILE // DIAG-GT7-941
+#include "video_core/renderer_vulkan/gt7_pass_profile_policy.h"
+#endif
 #include "video_core/renderer_vulkan/native_mode.h"
 #include "video_core/renderer_vulkan/occlusion_predication.h"
 #include "video_core/renderer_vulkan/pipeline_owner.h"
@@ -344,6 +347,10 @@ private:
     // DIAG-GT7-934: one pool owns all contiguous timestamp ranges of a sampled frame.
     // It is sealed only after the last list ends and recycled only after its last tick.
     struct GpuProfileFrame {
+        // DIAG-GT7-941: lifetime follows the same final scheduler tick as timestamps.
+        vk::QueryPool work_pool{};
+        std::vector<Gt7PassProfile::Pair> pairs;
+        u32 eligible = 0;
         vk::QueryPool pool{};
         u64 frame = 0, tick = 0, qpc = 0, qpf = 0;
         u32 seen = 0, used = 0, logged = 0;
@@ -1355,6 +1362,8 @@ private:
 #ifdef SHADGT_GT7_GPU_PROFILE // DIAG-GT7-933
     // DIAG-GT7-934: the pool belongs to the active/retired frame, never to a list.
     void GpuProfileSeal();
+    void CollectWork(const GpuProfileFrame& batch);
+    std::vector<vk::QueryPool> work_pools;
     bool GpuProfileReport(GpuProfileFrame& batch, const GpuTiming& t, std::span<const u64> stamps, double period_ms);
     void GpuProfileCoverage(const GpuProfileFrame& batch, u32 valid);
     u64 gpu_profile_collect_frame = ~0ull;

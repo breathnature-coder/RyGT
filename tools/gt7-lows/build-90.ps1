@@ -1,5 +1,5 @@
 # PERF-GT7-931: one timed helper build for the previous D and the new E renderer.
-param([Parameter(Mandatory=$true)][ValidateSet('D90','E','F','G','G2','H','I')][string]$Variant)
+param([Parameter(Mandatory=$true)][ValidateSet('D90','E','F','G','G2','G3','H','I')][string]$Variant)
 $ErrorActionPreference = 'Stop'
 if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Wrong checkout' }
 # FIX-GT7-927: freeze GitHub's verified v2.6.1 x64 asset digest.
@@ -10,11 +10,13 @@ $dir = "dist/$tool"
 $defines = 'GT7_CONSTANTS,GT7_NATIVE_INPUTS,GT7_LONG_CAPTURE'
 if ($Variant -eq 'E') { $defines += ',GT7_EXTENDED_INPUTS' }
 # PERF-GT7-932: same capture duration and pinned PresentMon as D90/E.
-if ($Variant -in @('F','G','G2','H','I')) { $defines += ',GT7_TESS_FRAGMENT' }
+if ($Variant -in @('F','G','G2','G3','H','I')) { $defines += ',GT7_TESS_FRAGMENT' }
 # DIAG-GT7-933: same pinning, distinct build and QPC columns.
-if ($Variant -in @('G','G2')) { $defines += ',GT7_PASS_PROFILE' }
+if ($Variant -in @('G','G2','G3')) { $defines += ',GT7_PASS_PROFILE' }
 # PERF-GT7-935: Release-only H A/B tool. No Vulkan profiler in this flavor.
 if ($Variant -in @('H','I')) { $defines += ',GT7_HOT_COLOUR' }
+# DIAG-GT7-941: H plus the separate profiling tool.
+if ($Variant -eq 'G3') { $defines += ',GT7_HOT_COLOUR,GT7_CROWD_PROFILE' }
 if ($Variant -eq 'I') { $defines += ',GT7_UNIFORM_FLAT' }
 New-Item -ItemType Directory -Force $dir | Out-Null
 function Get-Verified([string]$url, [string]$file, [string]$expected) {

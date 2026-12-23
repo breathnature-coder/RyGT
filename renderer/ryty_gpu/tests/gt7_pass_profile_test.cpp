@@ -14,6 +14,28 @@ int main() {
         assert(Detailed((n+2) * Interval) == Detailed((n+3) * Interval));
         assert(Detailed(n * Interval) != Detailed((n+2) * Interval));
     }
+    // DIAG-GT7-941: balanced parity for controls and work frames.
+    unsigned slots[2][2]{};
+    for (unsigned f = 1; f <= Interval * 8; ++f) {
+        if (WorkFrame(f)) assert(f % Interval == 0 && Detailed(f));
+        if (f % Interval == 0 && Detailed(f)) ++slots[WorkFrame(f)][f % 2];
+    }
+    assert(!WorkFrame(0));
+    for (auto& group : slots)
+        for (auto count : group) assert(count == 1);
+    for (unsigned flags = 0; flags < 32; ++flags) {
+        assert(WorkTarget(1920,2160,1,flags&1,flags&2,flags&4,flags&8,flags&16) == (flags == 7));
+    }
+    assert(!WorkTarget(1920,1080,1,true,true,true,false,false));
+    assert(!WorkTarget(1920,2160,2,true,true,true,false,false));
+    assert(!WorkTarget(1600,2160,1,true,true,true,false,false));
+    Work work;
+    for (unsigned i = 0; i < WorkLimit; ++i) work.Add({3000000,1,2,3,4,5});
+    work.Add({});
+    assert(work.calls == WorkLimit + 1 && work.empty == 1);
+    assert(work.counters[0] == 3000000ull * WorkLimit);
+    for (unsigned i = 1; i < 6; ++i) assert(work.counters[i] == i * WorkLimit);
+    assert((Pair{1,3} < Pair{2,1} && Pair{1,2} < Pair{1,3} && !(Pair{1,2} < Pair{1,2})));
     // Simulated frame with 700 lists, graphics beginning after the first 40.
     // Every written query index is unique, no gaps, no overruns, including truncated tails.
     for (bool detailed : {false, true}) {

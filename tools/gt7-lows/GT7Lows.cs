@@ -84,7 +84,11 @@ internal static class GT7Lows
     // DIAG-GT7-934: both arms keep the F rendering path and cache. Only sparse sampling differs.
     internal static Dictionary<string,string> PassProfile(bool enable)
     {
+#if GT7_CROWD_PROFILE
+        var options = HotColourProfile(true); // DIAG-GT7-941: pin both groups to H
+#else
         var options = TessProfile(true);
+#endif
         options["SHADGT_PARALLEL_RECORDING"] = "0"; // sample the serial native stream
         options["SHADGT_DIAG_GT7_PASS_PROFILE"] = enable ? "1" : "0";
         return options;
@@ -157,7 +161,7 @@ internal static class GT7Lows
             if (options.TryGetValue("SHADGT_DIAG_GT7_PASS_PROFILE", out probe) && probe == "1" &&
                 (s.Trim().Equals("stdout_level=Error", StringComparison.OrdinalIgnoreCase) ||
                  s.Trim().Equals("stdout_level=Critical", StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidOperationException("G2 版保留 Warning 日志级别，否则阶段样本无法写出。");
+                throw new InvalidOperationException("采样版保留 Warning 日志级别，否则阶段样本无法写出。");
 #endif
             string[] row = s.Split(new char[] {'='}, 3);
             if (row.Length != 3 || row[0].Trim() != "env" || !row[1].StartsWith("1|")) continue;
@@ -331,7 +335,7 @@ internal static class GT7Lows
         Save(file, stamp, arm, label, frames);
         Console.WriteLine("已写入 " + file);
 #if GT7_PASS_PROFILE
-        if (arm == "G2" || arm == "R") {
+        if (arm == "G2" || arm == "G3" || arm == "R") {
             // Renderer uses the normal asynchronous warning sink. Extract only our records;
             // never package the entire user log or interrupt gameplay to read it.
             Thread.Sleep(1500);
@@ -339,7 +343,7 @@ internal static class GT7Lows
             try {
                 if (!File.Exists(log)) throw new FileNotFoundException("未找到本次游戏 stdout.log。", log);
                 var path = Path.Combine(folder, "gpu-pass.log");
-                int n = 0, cover = 0, full = 0;
+                int n = 0, cover = 0, full = 0, work = 0;
                 using (var reader = new StreamReader(new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)))
                 using (var writer = new StreamWriter(path, false, new UTF8Encoding(false))) {
                     string line;
@@ -352,10 +356,14 @@ internal static class GT7Lows
                             ++cover;
                             if (CompleteCoverage(record)) ++full;
                         }
+                        if (record.StartsWith("DIAG-GT7-934-WORK ", StringComparison.Ordinal) &&
+                            record.Contains(" all=true ")) ++work;
                         writer.WriteLine(record);
                     }
                 }
                 Console.WriteLine("已提取 {0} 条 GPU 列表样本，{1} 个帧覆盖记录，其中 {2} 个列表完整（含预热）。", n, cover, full);
+                if (arm == "G3" || work > 0)
+                    Console.WriteLine("间接绘制计数共 {0} 帧（含预热），以采样时间内的有效帧为准。", work);
                 Console.WriteLine("请发送本次 results 子目录（raw-1.csv 和 gpu-pass.log）及汇总。");
                 if (n == 0 || full == 0) Console.WriteLine("未取得完整覆盖，请保留完整 stdout.log，文件为 " + log);
             } catch (IOException e) {
@@ -440,6 +448,11 @@ internal static class GT7Lows
         Console.WriteLine("P  仅试跑 I，不采样        R  补采运行中的游戏");
         Console.WriteLine("保留 4K TV、1.3 倍细节距离、比赛动态模糊和 60 帧，关闭内外帧生成。");
         Console.WriteLine("I 使用独立缓存。完成着色器编译并预热两圈后，按一次 Ctrl+F7。");
+#elif GT7_CROWD_PROFILE
+        Console.WriteLine("GT7  |  G3 主画面间接绘制计数  |  蓝月湾 90 秒  |  941");
+        Console.WriteLine("G  采集 GPU 计数和呈现时间    H  仅呈现时间    P  试跑 H    R  补采当前游戏");
+        Console.WriteLine("保留 4K TV 棋盘格、1.3 倍细节距离和比赛动态模糊，关闭内外插帧，比赛 60 帧。");
+        Console.WriteLine("预热两圈。看台前按一次 Ctrl+F7。G3 仅用于定位瓶颈，采样帧可能变慢。");
 #elif GT7_HOT_COLOUR
         Console.WriteLine("GT7  |  Release H  |  蓝月湾 90 秒  |  935");
         Console.WriteLine("H  热点颜色管线整体优化并采样    F  原渲染路径并采样");
@@ -494,6 +507,10 @@ internal static class GT7Lows
         if (key != ConsoleKey.I && key != ConsoleKey.H && key != ConsoleKey.P) return;
         string arm = key == ConsoleKey.H ? "H" : "I";
         var options = UniformFlatProfile(arm == "I");
+#elif GT7_CROWD_PROFILE
+        if (key != ConsoleKey.G && key != ConsoleKey.H && key != ConsoleKey.P) return;
+        string arm = key == ConsoleKey.G ? "G3" : "H";
+        var options = PassProfile(arm == "G3");
 #elif GT7_HOT_COLOUR
         if (key != ConsoleKey.H && key != ConsoleKey.F && key != ConsoleKey.P) return;
         string arm = key == ConsoleKey.F ? "F" : "H";

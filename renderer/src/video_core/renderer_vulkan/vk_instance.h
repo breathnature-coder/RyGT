@@ -480,6 +480,9 @@ public:
         return features.drawIndirectFirstInstance;
     }
 
+#ifdef SHADGT_GT7_GPU_PROFILE
+    bool WorkCountersAvailable() const { return features.pipelineStatisticsQuery; } // DIAG-GT7-941
+#endif
     /// NAT-161: the most draws one indirect draw command makes (1 without multiDrawIndirect).
     u32 MaxDrawIndirectCount() const {
         return features.multiDrawIndirect ? properties.limits.maxDrawIndirectCount : 1u;

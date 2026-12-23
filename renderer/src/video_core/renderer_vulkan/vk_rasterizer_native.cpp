@@ -1038,6 +1038,12 @@ NativeRenderer::~NativeRenderer() {
     }
 #if defined(SHADGT_DIAGNOSTICS) || defined(SHADGT_GT7_GPU_PROFILE)
 #ifdef SHADGT_GT7_GPU_PROFILE
+    // DIAG-GT7-941: all three ownership states are mutually exclusive.
+    for (const auto pool : work_pools) vk_device.destroyQueryPool(pool);
+    if (gpu_profile_active && gpu_profile_active->work_pool)
+        vk_device.destroyQueryPool(gpu_profile_active->work_pool);
+    for (const auto& batch : gpu_profile_pending)
+        if (batch->work_pool) vk_device.destroyQueryPool(batch->work_pool);
     // DIAG-GT7-934: each frame owns one pool; lists are non-owning ranges.
     if (gpu_profile_active && gpu_profile_active->pool) vk_device.destroyQueryPool(gpu_profile_active->pool);
     for (const auto& batch : gpu_profile_pending) vk_device.destroyQueryPool(batch->pool);

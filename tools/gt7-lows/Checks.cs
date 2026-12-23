@@ -72,6 +72,12 @@ class Checks
 #if GT7_PASS_PROFILE
         // DIAG-GT7-933: one experimental option, QPC-aligned raw capture.
         var sparse = GT7Lows.PassProfile(true);
+#if GT7_CROWD_PROFILE
+        // DIAG-GT7-941: no accidental reuse of the I or F profiles.
+        var expectedH = GT7Lows.HotColourProfile(true);
+        Require(sparse.Count == expectedH.Count + 1 && expectedH.All(e => sparse[e.Key] == e.Value));
+        Require(sparse["SHADGT_GT7_UNIFORM_FLAT"] == "0" && sparse["SHADGT_GT7_HOT_COLOUR"] == "1");
+#endif
         var noProbe = GT7Lows.PassProfile(false);
         Require(sparse.Count == noProbe.Count &&
                 sparse.Keys.Where(k => sparse[k] != noProbe[k]).Single() == "SHADGT_DIAG_GT7_PASS_PROFILE");
